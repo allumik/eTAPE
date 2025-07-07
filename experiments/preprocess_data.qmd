@@ -1,0 +1,192 @@
+---
+title: "eTAPE data preprocessing"
+format:
+  html:
+    code-fold: true
+    code-tools: true
+    embed-resources: true
+    self-contained-math: true
+jupyter: python3
+---
+
+This document details the preprocessing steps for the single-cell and bulk RNA-seq data used in the eTAPE model. It loads the raw data, performs normalization, filtering, and scaling, and saves the processed data for model training.
+
+## 1. Setup and Imports
+
+```{python}
+import pandas as pd
+import numpy as np
+import anndata
+import scanpy as sc
+import os
+import sys
+
+# Add the parent directory to the path to find the eTAPE package
+if not os.path.exists('./data/'):
+  directory = os.path.dirname(os.path.abspath(os.getcwd()))
+  sys.path.insert(0, directory)
+  os.chdir(directory)
+  print(f"Changed working directory to: {directory}")
+
+try:
+  from eTAPE.utils import ProcessInputData
+except ImportError:
+  from eTAPE.eTAPE.utils import ProcessInputData
+```
+
+## 2. Data Loading
+
+```{python}
+# --- Load Single-Cell Data ---
+sc_dat = sc.read_h5ad(
+  "data/endometriumAtlasV2_cells_with_counts.h5ad",
+  backed = "r"
+)
+
+# some prelims for data standardisation
+replace_dict = {
+  "Proliferative Early": "EP",
+  "Proliferative Late": "LP",
+  "Proliferative": "LP",
+  "Secretory Early": "ES",
+  "Secretory Mid": "MS",
+  "Secretory Late": "LS",
+  "Secretory Early-Mid": "MS",
+  "Mid-Secretory": "MS",
+  "Proliferative Disordered": "EP",
+  "Menstrual": "M"
+}
+
+replace_ct = { "Glandular_secretory": ["Glandular_secretory_FGF7"] }
+inv_replace_ct = {value: key for key, values in replace_ct.items() for value in values}
+cyclephase_to_include = ["LS", "LP", "EP", "ES", "MS", "M"]
+
+sc_dat.obs = (
+  sc_dat.obs
+  .assign(cyclephase=lambda x: x.Stage.replace(replace_dict).astype("category"))
+  .rename(columns={"sample": "samplename"})
+  .assign(celltype=lambda x: x.celltype.replace(inv_replace_ct).astype("category"))
+)
+
+count_tmp = sc_dat.obs.celltype.value_counts()
+no_go_celltype = list(count_tmp[count_tmp < 100].index) + ['eHormones', 'sHormones', 'dHormones']
+the_condition = "(celltype not in @sc_dat.var.index & celltype not in @no_go_celltype) & (Endometrial_pathology == 'C') & (cyclephase in @cyclephase_to_include)"
+sc_dat = sc_dat[sc_dat.obs.query(the_condition).index, :]
+
+## guarantee that we are dealing with raw counts
+sc_dat = sc_dat.to_memory()
+sc_dat.layers["scaled"] = sc_dat.X
+sc_dat.X = sc_dat.layers["counts"].copy()
+
+sc_adata = sc_dat.copy()
+
+# --- Load Bulk Data ---
+raw_bulk_df = pd.read_feather('data/star_mat_pheno.feather').set_index("sample")
+cols_to_keep = ["Timing_LH", "status_rif", "no_lb"]
+bulk_pheno = raw_bulk_df[cols_to_keep].copy()
+bulk_counts = (
+  raw_bulk_df
+  .drop(columns=cols_to_keep + ["HID", "ages"])
+  .transpose()
+  .rename_axis("gene_id")
+  .infer_objects()
+  .iloc[:-1]
+)
+bulk_pheno['Timing_LH'] = bulk_pheno['Timing_LH'] + 14
+bulk_pheno.rename(columns={'Timing_LH': 'cycleday'}, inplace=True)
+
+celvia_uf_raw = pd.read_feather("data/annot_raw.feather").set_index("gene_id").iloc[:-1]
+celvia_uf_pheno = (
+  pd.read_table("data/phenotype.tsv")
+  .set_index("samplename")
+  .query("samplename in @celvia_uf_raw.columns")
+  .assign(
+    cyclephase=lambda x: 
+      pd.Categorical(x.cyclephase, categories=["pro", "pre", "rec", "post"], ordered=True)
+  )
+)
+
+celvia_pheno_formatted = pd.DataFrame({
+  'cycleday': celvia_uf_pheno['cyclephase'].map({'pro': 11, 'pre': 16, 'rec': 21, 'post': 26}),
+  'status_rif': 0,
+  'no_lb': False
+}, index=celvia_uf_pheno.index)
+
+bulk_pheno = pd.concat([bulk_pheno, celvia_pheno_formatted])
+celvia_counts_transposed = celvia_uf_raw.T
+bulk_df_samples_as_rows = pd.concat([bulk_counts.T, celvia_counts_transposed], axis=0, join='inner')
+```
+
+## 3. Data Preprocessing and Normalization
+
+```{python}
+# --- Preprocessing ---
+model_params = {
+  "top_marker_num": 800,
+  "max_single_cells": round(sc_adata.n_obs / 2),
+}
+
+sc.pp.subsample(sc_adata, n_obs=model_params['max_single_cells'])
+top_genes = sc_adata.var.sort_values(by='highly_variable_rank').head(model_params["top_marker_num"]).index
+sc_adata = sc_adata[:, top_genes].copy()
+
+
+# --- Create Regression Target Vector - DAYWISE ---
+cycle_map = {'EP': 8, 'LP': 11, 'ES': 16, 'MS': 21, 'LS': 26, 'M': 6} # *guess* values for cycle phases
+sc_adata.obs['cycleday'] = sc_adata.obs['cyclephase'].astype(str).map(cycle_map).fillna(0).astype(int)
+sc_adata.obs['cycleday'] = sc_adata.obs['cycleday'].astype(float) / 28 # normalize to 28-day cycle
+
+
+# --- Create Regression Target Vector - PHASEWISE ---
+## use this, not the above, as default
+phase_to_class = {'M': 0, 'EP': 1, 'LP': 2, 'ES': 3, 'MS': 4, 'LS': 5}
+sc_adata.obs['cyclephase_class'] = sc_adata.obs['cyclephase'].astype(str).map(phase_to_class).astype(int) / len(phase_to_class.keys()) # Normalize to [0, 1] range
+
+
+# --- Create One-Hot Encoded Labels for cell-types ---
+cell_types = sorted(sc_adata.obs['celltype'].unique())
+n_cell_types = len(cell_types)
+ct_map = {name: i for i, name in enumerate(cell_types)}
+
+y_one_hot = np.zeros((sc_adata.n_obs, n_cell_types))
+c_vector = np.zeros((sc_adata.n_obs, n_cell_types))
+
+for i, (ct, phase_class) in enumerate(zip(sc_adata.obs['celltype'], sc_adata.obs['cyclephase_class'])):
+    y_one_hot[i, ct_map[ct]] = 1
+    if phase_class != -1: # Only assign a class if it's one of the 6
+        c_vector[i, ct_map[ct]] = phase_class
+
+
+# --- Format for ProcessInputData ---
+train_adata = anndata.AnnData(
+    X=sc_adata.X.toarray() if hasattr(sc_adata.X, 'toarray') else sc_adata.X,
+    obs=pd.DataFrame(y_one_hot, columns=cell_types)
+)
+train_adata.var_names = sc_adata.var_names
+
+train_x, train_y, test_x, genename, celltypes, samplename = ProcessInputData(
+    train_adata,
+    bulk_df_samples_as_rows,
+    scaler='mms',
+    variance_threshold=.9
+)
+```
+
+## 4. Save Processed Data
+
+```{python}
+# --- Save processed data ---
+output_dir = "./data/processed"
+os.makedirs(output_dir, exist_ok=True)
+
+np.save(os.path.join(output_dir, "train_x.npy"), train_x)
+np.save(os.path.join(output_dir, "train_y.npy"), train_y)
+np.save(os.path.join(output_dir, "train_c.npy"), c_vector)
+np.save(os.path.join(output_dir, "test_x.npy"), test_x)
+pd.DataFrame(samplename).to_pickle(os.path.join(output_dir, "test_index.pkl"))
+pd.DataFrame(celltypes).to_pickle(os.path.join(output_dir, "cell_types.pkl"))
+pd.DataFrame(genename).to_pickle(os.path.join(output_dir, "genename.pkl"))
+bulk_pheno.to_pickle(os.path.join(output_dir, "bulk_pheno.pkl"))
+
+print("Preprocessing complete. Processed data saved to ./data/processed/")
+```

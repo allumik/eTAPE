@@ -1,0 +1,101 @@
+---
+title: "eTAPE Model Training"
+format:
+  html:
+    code-fold: true
+    code-tools: true
+    embed-resources: true
+    self-contained-math: true
+jupyter: python3
+---
+
+This document loads the preprocessed data, trains the eTAPE model, and saves the prediction results. The loss plots from the training process are captured in the output.
+
+## 1. Setup and Imports
+
+```{python}
+import pandas as pd
+import numpy as np
+import pickle
+import torch
+import sys
+import os
+
+# Add the parent directory to the path to find the eTAPE package
+if not os.path.exists('./data/'):
+  directory = os.path.dirname(os.path.abspath(os.getcwd()))
+  sys.path.insert(0, directory)
+  os.chdir(directory)
+  print(f"Changed working directory to: {directory}")
+
+try:
+  from eTAPE import eTAPE
+  from eTAPE.train import train_model, predict_model
+except ImportError:
+  from eTAPE.eTAPE import eTAPE
+  from eTAPE.eTAPE.train import train_model, predict_model
+```
+
+## 2. Load Preprocessed Data
+
+```{python}
+# --- Load preprocessed data ---
+data_dir = "./data/processed"
+train_x = np.load(os.path.join(data_dir, "train_x.npy"))
+train_y = np.load(os.path.join(data_dir, "train_y.npy"))
+train_c = np.load(os.path.join(data_dir, "train_c.npy"))
+test_x = np.load(os.path.join(data_dir, "test_x.npy"))
+
+# Load metadata for prediction function
+samplename = pd.read_pickle(os.path.join(data_dir, "test_index.pkl"))[0].tolist()
+celltypes = pd.read_pickle(os.path.join(data_dir, "cell_types.pkl"))[0].tolist()
+genename = pd.read_pickle(os.path.join(data_dir, "genename.pkl"))[0].tolist()
+```
+
+## 3. Model Training
+
+```{python}
+# --- Model Training ---
+DEVICE = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+print(f"Using device: {DEVICE}")
+
+model_path = os.path.join(data_dir, "eTAPE_model.pth")
+
+# Train the regression model
+model = train_model(
+    train_x=train_x,
+    train_y=train_y,
+    train_reg_target=train_c,
+    epochs=2500,
+    batch_size=128,
+    regression_weight=1.2,
+    model_name=model_path
+)
+```
+
+## 4. Prediction and Saving Results
+
+```{python}
+# --- Prediction ---
+CellTypeSigm, Pred, HeadPred = predict_model(
+    test_x=test_x,
+    genename=genename,
+    celltypes=celltypes,
+    samplename=samplename,
+    model=model
+)
+
+# --- Save results ---
+results_dir = "./results"
+os.makedirs(results_dir, exist_ok=True)
+
+# Save the predictions
+Pred.to_pickle(os.path.join(results_dir, "pred_cell_fractions.pkl"))
+np.save(os.path.join(results_dir, "pred_continuous.npy"), HeadPred)
+
+# Save the signature matrices
+with open(os.path.join(results_dir, 'CellTypeSigm.pkl'), 'wb') as f:
+    pickle.dump(CellTypeSigm, f)
+
+print("Training and prediction complete. Results saved to ./results/")
+```

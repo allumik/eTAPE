@@ -1,0 +1,117 @@
+---
+title: "eTAPE model analysis"
+format:
+  html:
+    code-fold: true
+    code-tools: true
+    embed-resources: true
+    self-contained-math: true
+jupyter: python3
+---
+
+This notebook analyzes the results from the eTAPE model training and prediction. It assumes that the `preprocess_data.py` and `train_eTAPE.py` scripts have been run, and the results are available in the `./results` directory.
+
+## 1. Setup and Imports
+
+```{python}
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+import seaborn as sns
+import torch
+import sys
+import os
+from sklearn.metrics import confusion_matrix
+
+# Add the parent directory to the path to find the eTAPE package
+if not os.path.exists('./data/'):
+  directory = os.path.dirname(os.path.abspath(os.getcwd()))
+  sys.path.insert(0, directory)
+  os.chdir(directory)
+  print(f"Changed working directory to: {directory}")
+
+try:
+  from eTAPE.model import eTAPE
+except ImportError:
+  from eTAPE.eTAPE.model import eTAPE
+```
+
+## 2. Load Model and Results
+
+```{python}
+# --- Load results from files ---
+results_dir = "./results"
+data_dir = "./data/processed"
+
+pred_cell_fractions = np.load(os.path.join(results_dir, "pred_cell_fractions.npy"))
+pred_continuous = np.load(os.path.join(results_dir, "pred_continuous.npy"))
+
+test_index = pd.read_pickle(os.path.join(data_dir, "test_index.pkl"))[0]
+cell_types = pd.read_pickle(os.path.join(data_dir, "cell_types.pkl"))[0]
+bulk_pheno = pd.read_pickle(os.path.join(data_dir, "bulk_pheno.pkl"))
+
+# --- Load the trained model ---
+train_x = np.load(os.path.join(data_dir, "train_x.npy"))
+train_y = np.load(os.path.join(data_dir, "train_y.npy"))
+input_dim = train_x.shape[1]
+output_dim = train_y.shape[1]
+
+DEVICE = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+model = eTAPE(input_dim, output_dim).to(DEVICE)
+model_path = os.path.join(data_dir, "eTAPE_model.pth")
+model.load_state_dict(torch.load(model_path, map_location=DEVICE))
+model.eval()
+
+print("Model and results loaded successfully.")
+```
+
+## 3. Regression Analysis
+
+```{python}
+# Create a DataFrame with the regression predictions
+pred_continuous_df = pd.DataFrame(pred_continuous, index=test_index, columns=[f'{ct}_cycleday' for ct in cell_types])
+pred_continuous_df *= 6
+
+# Define a function to map true cycle days to phases
+def day_to_phase(day):
+    if day <= 6: return 'M'
+    if day <= 9: return 'EP'
+    if day <= 13: return 'LP'
+    if day <= 18: return 'ES'
+    if day <= 23: return 'MS'
+    return 'LS'
+
+# Create a dataframe for plotting
+plot_df = pred_continuous_df.copy()
+# Clean column names to get cell types
+plot_df.columns = [c.replace('_cycleday', '') for c in plot_df.columns] 
+
+# Add true cycle phase information from the bulk phenotype data
+true_phases = bulk_pheno.loc[test_index]['cycleday'].apply(day_to_phase)
+plot_df['True_Phase'] = true_phases
+
+# Melt the dataframe to a long format suitable for seaborn
+plot_df_long = plot_df.melt(id_vars=['True_Phase'], var_name='Cell_Type', value_name='Predicted_CycleDay')
+
+# Create the faceted violin plot
+g = sns.catplot(
+    data=plot_df_long,
+    x='Cell_Type',
+    y='Predicted_CycleDay',
+    col='True_Phase',
+    kind='violin',
+    col_wrap=2,  # Arrange facets in 2 columns for better readability
+    sharex=False, # Each facet will have its own x-axis labels
+    height=6,
+    aspect=1.2,
+    palette="viridis"
+)
+
+# Improve layout and labels
+g.fig.suptitle('Predicted Cycle Day Distribution per Cell Type, Faceted by True Cycle Phase', y=1.03, fontsize=18, weight='bold')
+g.set_axis_labels("Cell Type", "Predicted Cycle Phase (0-6)")
+g.set_titles("True Phase: {col_name}", size=14)
+g.set_xticklabels(rotation=90)
+plt.tight_layout(rect=[0, 0, 1, 0.97]) # Adjust layout to make space for suptitle
+plt.show()
+```
