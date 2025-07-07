@@ -154,7 +154,7 @@ c_vector = np.zeros((sc_adata.n_obs, n_cell_types))
 for i, (ct, phase_class) in enumerate(zip(sc_adata.obs['celltype'], sc_adata.obs['cyclephase_class'])):
     y_one_hot[i, ct_map[ct]] = 1
     if phase_class != -1: # Only assign a class if it's one of the 6
-        c_vector[i, ct_map[ct]] = phase_class
+        c_vector[i, :] = phase_class
 
 
 # --- Format for ProcessInputData ---
