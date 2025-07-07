@@ -41,7 +41,7 @@ class eTAPE(nn.Module):
       nn.Dropout(.4),
       nn.Linear(256, 128),
       nn.CELU(),
-      nn.Dropout(.4),
+      nn.Dropout(.2),
       nn.Linear(128, 64),
       nn.CELU(),
       nn.Linear(64, output_dim)
@@ -73,7 +73,7 @@ class eTAPE(nn.Module):
       nn.Linear(128, 64),
       nn.CELU(),
       nn.Linear(64, self.outputdim),
-      nn.Softmax()
+      nn.Sigmoid()
     )
 
     # Apply the custom weight initialization

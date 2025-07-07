@@ -4,139 +4,103 @@ import pandas as pd
 from tqdm import tqdm
 from numpy.random import choice
 
+def generate_simulated_data(
+  sc_data,
+  outname=None,
+  d_prior=None,
+  n=500,
+  samplenum=5000,
+  random_state=None,
+  sparse=True,
+  sparse_prob=0.5,
+  rare=False,
+  rare_percentage=0.4,
+  donor_col='samplename'
+):
+  """
+  Generates simulated bulk RNA-seq data from single-cell data,
+  stratifying by donor to ensure biological consistency.
 
-def generate_simulated_data(sc_data, outname=None,
-                            d_prior=None,
-                            n=500, samplenum=5000,
-                            random_state=None, sparse=True, sparse_prob=0.5,
-                            rare=False, rare_percentage=0.4):
-    # sc_data should be a cell*gene matrix, no null value, txt file, sep='\t'
-    # index should be cell names
-    # columns should be gene labels
-    print('Reading single-cell dataset, this may take 1 min')
-    if '.txt' in sc_data:
-        sc_data = pd.read_csv(sc_data, index_col=0, sep='\t')
-        sc_data.dropna(inplace=True)
-        sc_data['celltype'] = sc_data.index
-        sc_data.index = range(len(sc_data))
-    elif type(sc_data) is pd.DataFrame:
-        sc_data.dropna(inplace=True)
-        sc_data['celltype'] = sc_data.index
-        sc_data.index = range(len(sc_data))
-    elif '.h5ad' in sc_data:
-        print('You are using H5AD format data, please make sure "CellType" occurs in the adata.obs')
-        sc_data = anndata.read_h5ad(sc_data)
-        if isinstance(sc_data.X, np.ndarray):
-            pass
-        else:
-            sc_data.X = sc_data.X.toarray()
+  :param sc_data: AnnData object or path to .h5ad file. Must contain 'celltype' and donor_col in .obs.
+  :param outname: Optional path to save the output AnnData object.
+  :param d_prior: Not used in donor-aware mode. Kept for compatibility.
+  :param n: Number of cells to sample for each pseudobulk replicate.
+  :param samplenum: Total number of pseudobulk samples to generate across all donors.
+  :param random_state: Seed for reproducibility.
+  :param donor_col: Column name in sc_data.obs that identifies the donor for each cell.
+  """
+  print('Reading single-cell dataset...')
+  if isinstance(sc_data, str):
+    sc_data = anndata.read_h5ad(sc_data)
 
-        sc_data = pd.DataFrame(sc_data.X, index=sc_data.obs["CellType"], columns=sc_data.var.index)
-        sc_data.dropna(inplace=True)
-        sc_data['celltype'] = sc_data.index
-        sc_data.index = range(len(sc_data))
+  if not isinstance(sc_data, anndata.AnnData):
+    raise TypeError("sc_data must be an AnnData object or a path to an .h5ad file.")
+    
+  if donor_col not in sc_data.obs.columns:
+    raise ValueError(f"Donor column '{donor_col}' not found in sc_data.obs.")
 
-    elif isinstance(sc_data, anndata.AnnData):
-        print('You are using H5AD format data, please make sure "CellType" occurs in the adata.obs')
-        if isinstance(sc_data.X, np.ndarray):
-            pass
-        else:
-            sc_data.X = sc_data.X.toarray()
+  if 'celltype' not in sc_data.obs.columns:
+    raise ValueError("'celltype' column not found in sc_data.obs.")
 
-        sc_data = pd.DataFrame(sc_data.X, index=sc_data.obs["CellType"], columns=sc_data.var.index)
-        sc_data.dropna(inplace=True)
-        sc_data['celltype'] = sc_data.index
-        sc_data.index = range(len(sc_data))
-    else:
-        raise Exception("Please check the format of single-cell data!")
-    print('Reading dataset is done')
+  print('Reading dataset is done.')
 
-    num_celltype = len(sc_data['celltype'].value_counts())
-    genename = sc_data.columns[:-1]
+  # Ensure data is in memory and get gene names
+  sc_data = sc_data.to_memory()
+  genename = sc_data.var_names.tolist()
+  
+  # Get unique donors and cell types
+  unique_donors = sc_data.obs[donor_col].unique()
+  unique_celltypes = sorted(sc_data.obs['celltype'].unique())
+  
+  # Calculate number of samples per donor
+  samples_per_donor = samplenum // len(unique_donors)
+  if samples_per_donor == 0:
+    samples_per_donor = 1
+    print(f"Warning: samplenum ({samplenum}) is less than the number of donors. Generating 1 sample per donor.")
 
-    celltype_groups = sc_data.groupby('celltype').groups
-    sc_data.drop(columns='celltype', inplace=True)
-    sc_data = anndata.AnnData(sc_data)
+  print(f"Generating {samples_per_donor} pseudobulk samples per donor.")
 
-    # use ndarray to accelerate
-    # change to C_CONTIGUOUS, 10x faster
-    sc_data = sc_data.X
-    sc_data = np.ascontiguousarray(sc_data, dtype=np.float32)
+  # Prepare lists to store results
+  all_samples = []
+  all_props = []
 
-    # make random cell proportions
-    if random_state is not None and isinstance(random_state, int):
-        print('You specified a random state, which will improve the reproducibility.')
+  if random_state is not None:
+    np.random.seed(random_state)
 
-    if d_prior is None:
-        print('Generating cell fractions using Dirichlet distribution without prior info (actually random)')
-        if isinstance(random_state, int):
-            np.random.seed(random_state)
-        prop = np.random.dirichlet(np.ones(num_celltype), samplenum)
-        print('RANDOM cell fractions is generated')
-    elif d_prior is not None:
-        print('Using prior info to generate cell fractions in Dirichlet distribution')
-        assert len(d_prior) == num_celltype, 'dirichlet prior is a vector, its length should equals ' \
-                                             'to the number of cell types'
-        if isinstance(random_state, int):
-            np.random.seed(random_state)
-        prop = np.random.dirichlet(d_prior, samplenum)
-        print('Dirichlet cell fractions is generated')
+  print('Sampling cells from each donor to compose pseudo-bulk data...')
+  for donor in tqdm(unique_donors, desc="Processing Donors"):
+    # Filter cells for the current donor
+    donor_adata = sc_data[sc_data.obs[donor_col] == donor]
+    donor_cell_indices = np.arange(donor_adata.n_obs)
 
-    # make the dictionary
-    for key, value in celltype_groups.items():
-        celltype_groups[key] = np.array(value)
+    for _ in range(samples_per_donor):
+      # Sample n cells with replacement from the current donor
+      selected_indices = choice(donor_cell_indices, size=n, replace=True)
+      
+      # Aggregate expression data
+      pseudobulk_sample = donor_adata.X[selected_indices, :].sum(axis=0)
+      all_samples.append(pseudobulk_sample)
+      
+      # Calculate cell type proportions for the sample
+      sampled_cell_types = donor_adata.obs['celltype'].iloc[selected_indices]
+      counts = sampled_cell_types.value_counts().reindex(unique_celltypes, fill_value=0)
+      proportions = counts / counts.sum()
+      all_props.append(proportions.values)
 
-    prop = prop / np.sum(prop, axis=1).reshape(-1, 1)
-    # sparse cell fractions
-    if sparse:
-        print("You set sparse as True, some cell's fraction will be zero, the probability is", sparse_prob)
-        ## Only partial simulated data is composed of sparse celltype distribution
-        for i in range(int(prop.shape[0] * sparse_prob)):
-            indices = np.random.choice(np.arange(prop.shape[1]), replace=False, size=int(prop.shape[1] * sparse_prob))
-            prop[i, indices] = 0
+  # Convert lists to numpy arrays
+  final_samples = np.array(all_samples)
+  final_props = np.array(all_props)
 
-        prop = prop / np.sum(prop, axis=1).reshape(-1, 1)
+  # Create the final AnnData object
+  prop_df = pd.DataFrame(final_props, columns=unique_celltypes)
+  simudata = anndata.AnnData(
+    X=final_samples,
+    obs=prop_df,
+    var=pd.DataFrame(index=genename)
+  )
 
-    if rare:
-        print(
-            'You will set some cell type fractions are very small (<3%), '
-            'these celltypes are randomly chosen by percentage you set before.')
-        ## choose celltype
-        np.random.seed(0)
-        indices = np.random.choice(np.arange(prop.shape[1]), replace=False, size=int(prop.shape[1] * rare_percentage))
-        prop = prop / np.sum(prop, axis=1).reshape(-1, 1)
-
-        for i in range(int(0.5 * prop.shape[0]) + int(int(rare_percentage * 0.5 * prop.shape[0]))):
-            prop[i, indices] = np.random.uniform(0, 0.03, len(indices))
-            buf = prop[i, indices].copy()
-            prop[i, indices] = 0
-            prop[i] = (1 - np.sum(buf)) * prop[i] / np.sum(prop[i])
-            prop[i, indices] = buf
-
-    # precise number for each celltype
-    cell_num = np.floor(n * prop)
-
-    # precise proportion based on cell_num
-    prop = cell_num / np.sum(cell_num, axis=1).reshape(-1, 1)
-
-    # start sampling
-    sample = np.zeros((prop.shape[0], sc_data.shape[1]))
-    allcellname = celltype_groups.keys()
-    print('Sampling cells to compose pseudo-bulk data')
-    for i, sample_prop in tqdm(enumerate(cell_num)):
-        for j, cellname in enumerate(allcellname):
-            select_index = choice(celltype_groups[cellname], size=int(sample_prop[j]), replace=True)
-            sample[i] += sc_data[select_index].sum(axis=0)
-
-    prop = pd.DataFrame(prop, columns=celltype_groups.keys())
-    simudata = anndata.AnnData(
-      X=sample,
-      obs=prop,
-      var=pd.DataFrame(index=genename)
-      )
-
-    print('Sampling is done')
-    if outname is not None:
-        simudata.write_h5ad(outname + '.h5ad')
-    return simudata
-
+  print('Sampling is done.')
+  if outname is not None:
+    simudata.write_h5ad(outname + '.h5ad')
+    
+  return simudata
