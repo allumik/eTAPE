@@ -46,7 +46,7 @@ data_dir = "./data/processed"
 pred_cell_fractions = np.load(os.path.join(results_dir, "pred_cell_fractions.npy"))
 pred_continuous = np.load(os.path.join(results_dir, "pred_continuous.npy"))
 
-test_index = pd.read_pickle(os.path.join(data_dir, "test_index.pkl"))[0]
+test_index = pd.read_pickle(os.path.join(data_dir, "test_index.pkl"))[0].tolist()
 cell_types = pd.read_pickle(os.path.join(data_dir, "cell_types.pkl"))[0]
 bulk_pheno = pd.read_pickle(os.path.join(data_dir, "bulk_pheno.pkl"))
 
@@ -66,6 +66,8 @@ print("Model and results loaded successfully.")
 ```
 
 ## 3. Regression Analysis
+
+### Predicted Cycle Day Distribution per Cell Type, Faceted by True Cycle Phase
 
 ```{python}
 # Create a DataFrame with the regression predictions
@@ -89,9 +91,10 @@ plot_df.columns = [c.replace('_cycleday', '') for c in plot_df.columns]
 # Add true cycle phase information from the bulk phenotype data
 true_phases = bulk_pheno.loc[test_index]['cycleday'].apply(day_to_phase)
 plot_df['True_Phase'] = true_phases
+plot_df['Status_RIF'] = bulk_pheno.loc[test_index]['status_rif']
 
 # Melt the dataframe to a long format suitable for seaborn
-plot_df_long = plot_df.melt(id_vars=['True_Phase'], var_name='Cell_Type', value_name='Predicted_CycleDay')
+plot_df_long = plot_df.melt(id_vars=['True_Phase', 'Status_RIF'], var_name='Cell_Type', value_name='Predicted_CycleDay')
 
 # Create the faceted violin plot
 g = sns.catplot(
@@ -99,12 +102,11 @@ g = sns.catplot(
     x='Cell_Type',
     y='Predicted_CycleDay',
     col='True_Phase',
-    kind='violin',
+    kind='box',
     col_wrap=2,  # Arrange facets in 2 columns for better readability
     sharex=False, # Each facet will have its own x-axis labels
     height=6,
-    aspect=1.2,
-    palette="viridis"
+    aspect=1.2
 )
 
 # Improve layout and labels
@@ -113,5 +115,101 @@ g.set_axis_labels("Cell Type", "Predicted Cycle Phase (0-6)")
 g.set_titles("True Phase: {col_name}", size=14)
 g.set_xticklabels(rotation=90)
 plt.tight_layout(rect=[0, 0, 1, 0.97]) # Adjust layout to make space for suptitle
+plt.show()
+```
+
+And another plot showing only the MS phase with the RIF and healthy samples:
+
+```{python}
+# Create the faceted violin plot
+g = sns.catplot(
+  data=plot_df_long[plot_df_long['True_Phase'] == 'MS'],
+  x='Cell_Type',
+  y='Predicted_CycleDay',
+  hue='Status_RIF',
+  kind='box',
+  height=6,
+  aspect=2,
+  legend="brief",
+  )
+
+# Iterate over each subplot in the catplot
+for ax in g.axes.flat:
+  # Check if the axis exists (to avoid errors if there are more facets defined than subplots)
+  if ax is not None:
+    # Get the current x-axis labels
+    labels = ax.get_xticklabels()
+    # Rotate the labels by 45 degrees
+    ax.set_xticklabels(labels, rotation=45, ha='right')
+
+g.fig.suptitle('Predicted Cycle Day Distribution per Cell Type, Faceted by RIF Status in MS Phase', y=1.03, fontsize=18, weight='bold')
+g.set_axis_labels("Cell Type", "Predicted Cycle Phase (0-6)")
+plt.show()
+```
+
+### Mean Predicted Cycle Day vs. Actual Cycle Day
+
+This plot shows the correlation between the true cycle day of each bulk sample and the mean cycle day predicted by the model across all de-convoluted cell types.
+
+```{python}
+# Create a DataFrame with the regression predictions
+pred_continuous_df = pd.DataFrame(pred_continuous, index=test_index, columns=[f'{ct}_cycleday' for ct in cell_types])
+pred_continuous_df = pred_continuous_df * 28
+
+# Calculate the simple mean of predicted cycle days across all cell types for each sample
+# mean_predicted_cycleday = pred_continuous_df.max(axis=1)
+mean_predicted_cycleday = pred_continuous_df["Ciliated_cycleday"]
+
+results_df = bulk_pheno.loc[test_index].copy()
+results_df['Predicted_Mean_CycleDay'] = mean_predicted_cycleday
+results_df.rename(columns={'cycleday': 'Actual_CycleDay'}, inplace=True)
+
+# Plot the comparison
+plt.style.use('seaborn-v0_8-whitegrid')
+plt.figure(figsize=(12, 9))
+sns.scatterplot(data=results_df, x='Actual_CycleDay', y='Predicted_Mean_CycleDay', hue='status_rif', s=80, alpha=0.8)
+plt.title('Mean Predicted Cycle Day vs. Actual Cycle Day', fontsize=18, weight='bold')
+plt.xlabel('Actual Cycle Day', fontsize=14)
+plt.ylabel('Mean Predicted Cycle Day', fontsize=14)
+
+max_val = max(results_df['Actual_CycleDay'].max(), results_df['Predicted_Mean_CycleDay'].max())
+min_val = min(results_df['Actual_CycleDay'].min(), results_df['Predicted_Mean_CycleDay'].min())
+plt.plot([min_val, max_val], [min_val, max_val], 'r--', linewidth=2, label='Ideal (y=x)')
+
+plt.legend(title='RIF Status', fontsize=12)
+plt.show()
+
+correlation = results_df[['Actual_CycleDay', 'Predicted_Mean_CycleDay']].corr().iloc[0, 1]
+print(f"\nPearson Correlation between actual and mean predicted cycle days: {correlation:.4f}")
+```
+
+### Predicted Cell Type Ratios Across the Menstrual Cycle
+
+This stacked area plot illustrates how the predicted proportions of different cell types change throughout the menstrual cycle. The samples on the x-axis are sorted by their true cycle day.
+
+```{python}
+# --- Create a dataframe for the stacked area plot ---
+# Ensure bulk_pheno and pred_cell_fractions are aligned by index
+bulk_pheno_subset = bulk_pheno.loc[test_index]
+fractions_df = pd.DataFrame(pred_cell_fractions, index=test_index)
+fractions_df.columns = cell_types
+
+# Add 'Actual_CycleDay' to the DataFrame
+fractions_df['Actual_CycleDay'] = bulk_pheno_subset['cycleday'].values
+
+# Group by 'Actual_CycleDay' and calculate the mean cell type fractions for each day
+fractions_df_grouped = fractions_df.groupby('Actual_CycleDay').mean()
+
+# Create the stacked area plot
+plt.style.use('seaborn-v0_8-whitegrid')
+fig, ax = plt.subplots(figsize=(18, 10))
+fractions_df_grouped.plot(kind='area', stacked=True, ax=ax, cmap='tab20')
+
+# Improve layout and labels
+ax.set_title('Average Predicted Cell Type Ratios Across the Menstrual Cycle', fontsize=18, weight='bold')
+ax.set_xlabel('Actual Cycle Day', fontsize=14)
+ax.set_ylabel('Average Predicted Cell Type Proportion', fontsize=14)
+ax.legend(title='Cell Type', bbox_to_anchor=(1.05, 1), loc='upper left')
+plt.tight_layout()
 plt.show()
 ```

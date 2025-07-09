@@ -8,6 +8,7 @@ from torch.utils.data import Dataset
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 warnings.filterwarnings("ignore")
 
+
 def initialize_weight(m):
   """
   Applies Xavier uniform initialization to linear layers and sets biases to zero.
@@ -16,7 +17,6 @@ def initialize_weight(m):
     nn.init.xavier_uniform_(m.weight.data)
     if m.bias is not None:
       nn.init.constant_(m.bias.data, 0)
-
 
 class eTAPE(nn.Module):
   """
@@ -28,22 +28,22 @@ class eTAPE(nn.Module):
     self.state = 'train'  # or 'test'
     self.inputdim = input_dim
     self.outputdim = output_dim
-    self.sig_feature_dim = 256
+    self.sig_feature_dim = 128
 
     # Encoder
     self.encoder = nn.Sequential(
-      nn.Dropout(.4),
+      nn.Dropout(.1),
       nn.Linear(self.inputdim, 512),
-      nn.CELU(),
-      nn.Dropout(.4),
+      nn.ReLU(),
+      nn.Dropout(.1),
       nn.Linear(512, 256),
-      nn.CELU(),
-      nn.Dropout(.4),
+      nn.ReLU(),
+      nn.Dropout(.1),
       nn.Linear(256, 128),
-      nn.CELU(),
-      nn.Dropout(.2),
+      nn.ReLU(),
+      nn.Dropout(.1),
       nn.Linear(128, 64),
-      nn.CELU(),
+      nn.ReLU(),
       nn.Linear(64, output_dim)
     )
 
@@ -53,25 +53,31 @@ class eTAPE(nn.Module):
       nn.Linear(64, 128, bias=False),
       nn.Linear(128, 256, bias=False),
       nn.Linear(256, 512, bias=False),
-      nn.Linear(512, self.inputdim, bias=False)
+      nn.Linear(512, self.inputdim, bias=False),
+      nn.ReLU()
     )
 
     # A small network to process the signature matrix
     self.sig_processor = nn.Sequential(
-        nn.Linear(self.outputdim * self.inputdim, 512),
-        nn.CELU(),
-        nn.Linear(512, self.sig_feature_dim),
-        nn.CELU()
+      nn.Dropout(.1),
+      nn.Linear(self.outputdim * self.inputdim, 256),
+      nn.ReLU(),
+      nn.Dropout(.1),
+      nn.Linear(256, self.sig_feature_dim)
     )
 
     # Regression head takes a combined feature vector as input
     self.regression_decoder = nn.Sequential(
+      nn.Dropout(.1),
       nn.Linear(self.outputdim + self.sig_feature_dim, 256),
-      nn.CELU(),
+      nn.ReLU(),
+      nn.Dropout(.1),
       nn.Linear(256, 128),
-      nn.CELU(),
+      nn.ReLU(),
+      nn.Dropout(.1),
       nn.Linear(128, 64),
-      nn.CELU(),
+      nn.ReLU(),
+      nn.Dropout(.1),
       nn.Linear(64, self.outputdim),
       nn.Sigmoid()
     )

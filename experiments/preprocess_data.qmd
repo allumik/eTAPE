@@ -60,6 +60,13 @@ replace_dict = {
 replace_ct = { "Glandular_secretory": ["Glandular_secretory_FGF7"] }
 inv_replace_ct = {value: key for key, values in replace_ct.items() for value in values}
 cyclephase_to_include = ["LS", "LP", "EP", "ES", "MS", "M"]
+ct_to_exclude = [
+  *sc_dat.obs
+  .query('lineage == "Immune" or lineage == "Endothelial"')
+  .celltype
+  .unique()
+  .tolist()
+]
 
 sc_dat.obs = (
   sc_dat.obs
@@ -69,7 +76,7 @@ sc_dat.obs = (
 )
 
 count_tmp = sc_dat.obs.celltype.value_counts()
-no_go_celltype = list(count_tmp[count_tmp < 100].index) + ['eHormones', 'sHormones', 'dHormones']
+no_go_celltype = list(count_tmp[count_tmp < 100].index) + ['eHormones', 'sHormones', 'dHormones'] + ct_to_exclude
 the_condition = "(celltype not in @sc_dat.var.index & celltype not in @no_go_celltype) & (Endometrial_pathology == 'C') & (cyclephase in @cyclephase_to_include)"
 sc_dat = sc_dat[sc_dat.obs.query(the_condition).index, :]
 
