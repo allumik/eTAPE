@@ -66,9 +66,8 @@ model = train_model(
     train_x=train_x,
     train_y=train_y,
     train_reg_target=train_c,
-    epochs=1000,
+    epochs=2500,
     batch_size=128,
-    # regression_weight=1.5,
     model_name=model_path
 )
 ```

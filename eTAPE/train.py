@@ -10,8 +10,8 @@ import pandas as pd
 from .model import eTAPE, CustomDataset, device
 from .utils import showloss
 
-def _training_stage(model, train_loader, optimizer, epochs=128, regression_weight=1.0):
-  """Internal function for the main training loop."""
+def _training_stage(model, train_loader, optimizer, epochs=128):
+  """Internal function for the main training loop with dynamic loss weighting."""
   model.train()
   model.state = 'train'
   
@@ -22,21 +22,34 @@ def _training_stage(model, train_loader, optimizer, epochs=128, regression_weigh
       optimizer.zero_grad()
       x_recon, cell_prop, sigm, regression_output = model(data)
       
-      deconv_loss = F.l1_loss(cell_prop, label)
-      recon_loss = F.l1_loss(x_recon, data)
-      regr_loss = F.mse_loss(regression_output, reg_target)
+      # Calculate the raw, unweighted losses
+      deconv_loss_raw = F.l1_loss(cell_prop, label)
+      recon_loss_raw = F.l1_loss(x_recon, data)
+      regr_loss_raw = F.mse_loss(regression_output, reg_target)
       
-      batch_loss = deconv_loss + recon_loss + regression_weight * regr_loss
+      # Apply uncertainty weighting to balance the tasks
+      precision_deconv = torch.exp(-model.log_var_deconv)
+      loss_deconv = precision_deconv * deconv_loss_raw + model.log_var_deconv
+
+      precision_recon = torch.exp(-model.log_var_recon)
+      loss_recon = precision_recon * recon_loss_raw + model.log_var_recon
+
+      precision_regr = torch.exp(-model.log_var_regr)
+      loss_regr = precision_regr * regr_loss_raw + model.log_var_regr
+
+      # The total loss is the sum of the weighted losses
+      batch_loss = loss_deconv + loss_recon + loss_regr
       batch_loss.backward()
       optimizer.step()
 
-      deconv_losses.append(deconv_loss.cpu().detach().numpy())
-      recon_losses.append(recon_loss.cpu().detach().numpy())
-      regr_losses.append(regr_loss.cpu().detach().numpy())
+      # Store the raw losses for monitoring purposes
+      deconv_losses.append(deconv_loss_raw.cpu().detach().numpy())
+      recon_losses.append(recon_loss_raw.cpu().detach().numpy())
+      regr_losses.append(regr_loss_raw.cpu().detach().numpy())
 
   return model, deconv_losses, recon_losses, regr_losses
 
-def _adaptive_stage(model, data, optimizerD, optimizerE, step=10, max_iter=5, regression_weight=1.0):
+def _adaptive_stage(model, data, optimizerD, optimizerE, step=10, max_iter=5):
   """Internal function for the adaptive fine-tuning stage."""
   data = torch.from_numpy(data).float().to(device)
   model.eval()
@@ -61,8 +74,8 @@ def _adaptive_stage(model, data, optimizerD, optimizerE, step=10, max_iter=5, re
       x_recon, pred, _, regr = model(data)
       loss_pred = F.l1_loss(ori_pred, pred)
       loss_recon = F.l1_loss(x_recon, data)
-      loss_regr = F.l1_loss(ori_regr, regr)
-      batch_loss = loss_pred + loss_recon + (regression_weight * loss_regr)
+      loss_regr = F.l1_loss(ori_regr, regr) # Using L1 here for consistency in adaptive stage
+      batch_loss = loss_pred + loss_recon + loss_regr
       batch_loss.backward()
       optimizerE.step()
 
@@ -72,7 +85,7 @@ def _adaptive_stage(model, data, optimizerD, optimizerE, step=10, max_iter=5, re
   return sigm.cpu().detach().numpy(), pred.detach().cpu().numpy(), regr.detach().cpu().numpy()
 
 def train_model(train_x, train_y, train_reg_target,
-                batch_size=128, epochs=128, regression_weight=1.0, model_name=None):
+                batch_size=128, epochs=128, model_name=None):
   """Trains the eTAPE model."""
   train_dataset = CustomDataset(train_x, train_y, train_reg_target)
   train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True)
@@ -82,7 +95,7 @@ def train_model(train_x, train_y, train_reg_target,
   
   print('Start training')
   model, deconv_loss, recon_loss, regr_loss = _training_stage(
-      model, train_loader, optimizer, epochs=epochs, regression_weight=regression_weight
+      model, train_loader, optimizer, epochs=epochs
   )
   print('Training is done')
 
@@ -104,7 +117,8 @@ def predict_model(test_x, genename, celltypes, samplename, model):
   n_samples = test_x.shape[0]
   
   all_cell_props = np.zeros((n_samples, len(celltypes)))
-  all_head_preds = np.zeros((n_samples, len(celltypes)))
+  # The regression head now outputs 2 values per cell type
+  all_head_preds = np.zeros((n_samples, len(celltypes) * 2))
   TestSigmList = np.zeros((n_samples, len(celltypes), len(genename)))
 
   print('Start high-definition prediction for each sample')
@@ -116,6 +130,7 @@ def predict_model(test_x, genename, celltypes, samplename, model):
     optimizerD = torch.optim.Adam(decoder_parameters, lr=1e-4)
     optimizerE = torch.optim.Adam(encoder_parameters, lr=1e-4)
     
+    # Adaptive stage does not use dynamic loss weighting, keeping its logic separate
     sigm, cell_prop, head_pred = _adaptive_stage(model, sample_x, optimizerD, optimizerE, step=50, max_iter=3)
     
     TestSigmList[i, :, :] = sigm

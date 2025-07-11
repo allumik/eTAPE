@@ -70,9 +70,9 @@ ct_to_exclude = [
 
 sc_dat.obs = (
   sc_dat.obs
-  .assign(cyclephase=lambda x: x.Stage.replace(replace_dict).astype("category"))
+  .assign(cyclephase=lambda x: x.Stage.replace(replace_dict).astype(str))
   .rename(columns={"sample": "samplename"})
-  .assign(celltype=lambda x: x.celltype.replace(inv_replace_ct).astype("category"))
+  .assign(celltype=lambda x: x.celltype.replace(inv_replace_ct).astype(str))
 )
 
 count_tmp = sc_dat.obs.celltype.value_counts()
@@ -129,40 +129,40 @@ bulk_df_samples_as_rows = pd.concat([bulk_counts.T, celvia_counts_transposed], a
 ```{python}
 # --- Preprocessing ---
 model_params = {
-  "top_marker_num": 800,
-  "max_single_cells": round(sc_adata.n_obs / 2),
+  "top_marker_num": 500,
+  "max_single_cells": 10000,
 }
 
-sc.pp.subsample(sc_adata, n_obs=model_params['max_single_cells'])
+# Filter highly variable genes and subsample single cells
+# sc.pp.subsample(sc_adata, n_obs=model_params['max_single_cells'])
 top_genes = sc_adata.var.sort_values(by='highly_variable_rank').head(model_params["top_marker_num"]).index
 sc_adata = sc_adata[:, top_genes].copy()
-
-
-# --- Create Regression Target Vector - DAYWISE ---
-cycle_map = {'EP': 8, 'LP': 11, 'ES': 16, 'MS': 21, 'LS': 26, 'M': 6} # *guess* values for cycle phases
-sc_adata.obs['cycleday'] = sc_adata.obs['cyclephase'].astype(str).map(cycle_map).fillna(0).astype(int)
-sc_adata.obs['cycleday'] = sc_adata.obs['cycleday'].astype(float) / 28 # normalize to 28-day cycle
-
-
-# --- Create Regression Target Vector - PHASEWISE ---
-## use this, not the above, as default
-phase_to_class = {'M': 0, 'EP': 1, 'LP': 2, 'ES': 3, 'MS': 4, 'LS': 5}
-sc_adata.obs['cyclephase_class'] = sc_adata.obs['cyclephase'].astype(str).map(phase_to_class).astype(int) / len(phase_to_class.keys()) # Normalize to [0, 1] range
-
 
 # --- Create One-Hot Encoded Labels for cell-types ---
 cell_types = sorted(sc_adata.obs['celltype'].unique())
 n_cell_types = len(cell_types)
 ct_map = {name: i for i, name in enumerate(cell_types)}
 
+# --- Create Regression Target Vector - PHASEWISE (Cyclical) ---
+phase_to_class = {'M': 0, 'EP': 1, 'LP': 2, 'ES': 3, 'MS': 4, 'LS': 5}
+T = len(phase_to_class) # The period of the cycle (6 phases)
+sc_adata.obs['cyclephase_class'] = sc_adata.obs['cyclephase'].astype(str).map(phase_to_class)
+
 y_one_hot = np.zeros((sc_adata.n_obs, n_cell_types))
-c_vector = np.zeros((sc_adata.n_obs, n_cell_types))
+# Target vector will have 2 values (sin, cos) for each cell type.
+c_vector = np.zeros((sc_adata.n_obs, n_cell_types * 2))
 
 for i, (ct, phase_class) in enumerate(zip(sc_adata.obs['celltype'], sc_adata.obs['cyclephase_class'])):
     y_one_hot[i, ct_map[ct]] = 1
-    if phase_class != -1: # Only assign a class if it's one of the 6
-        c_vector[i, :] = phase_class
-
+    if pd.notna(phase_class): # Check if phase_class is not NaN
+        # Calculate sin and cos components for the phase
+        sin_val = np.sin(2 * np.pi * phase_class / T)
+        cos_val = np.cos(2 * np.pi * phase_class / T)
+        # The target is the same for all cell types in a sample.
+        # Fill the vector with alternating sin and cos values.
+        for j in range(n_cell_types):
+            c_vector[i, 2*j] = sin_val
+            c_vector[i, 2*j + 1] = cos_val
 
 # --- Format for ProcessInputData ---
 train_adata = anndata.AnnData(
@@ -172,11 +172,18 @@ train_adata = anndata.AnnData(
 train_adata.var_names = sc_adata.var_names
 
 train_x, train_y, test_x, genename, celltypes, samplename = ProcessInputData(
-    train_adata,
-    bulk_df_samples_as_rows,
-    scaler='mms',
-    variance_threshold=.9
+  train_adata,
+  bulk_df_samples_as_rows,
+  scaler='mms',
+  variance_threshold=.95
 )
+
+# import seaborn as sns
+# import matplotlib.pyplot as plt
+# sns.histplot(data=np.mean(train_x, axis=0), kde=True, edgecolor=None)
+# sns.histplot(data=np.mean(test_x, axis=0), kde=True, edgecolor=None)
+# plt.legend(title='datatype', labels=['trainingdata', 'testdata'])
+# plt.show()
 ```
 
 ## 4. Save Processed Data

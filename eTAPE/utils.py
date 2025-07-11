@@ -39,7 +39,7 @@ def ProcessInputData(
   elif type(train_data) is str:
     train_data = anndata.read_h5ad(train_data)
   train_x = train_data.to_memory().copy()
-  train_y = train_data.obs
+  train_y = train_data.to_memory().copy().obs
   print('Reading is done!')
 
 
@@ -58,24 +58,26 @@ def ProcessInputData(
 
   ### find intersected genes
   print('Finding intersected genes...')
+  print("......filtering out under and over expressed genes in both datasets")
+  sc.pp.filter_genes(train_x, min_counts=100, inplace=True)
+  sc.pp.filter_genes(train_x, min_cells=10, inplace=True)
+  test_x = test_x.loc[:, (test_x.sum(axis=0) >= 10)]
+  print("......finding intersected genes")
   inter = train_x.var_names.intersection(test_x.columns)
   train_x = train_x[:, inter]
   test_x = test_x[inter]
+  print('Intersected gene number is ', len(inter))
 
   genename = list(inter)
   celltypes = train_y.columns
   samplename = test_x.index
 
 
-  print('Intersected gene number is ', len(inter))
-  ### MinMax process
-  print('Scaling...')
+  print('Normalizing...')
   print("......normalize the single cell data")
   sc.pp.normalize_total(train_x, target_sum=sc_target_sum, exclude_highly_expressed=True)
   print("......log1p the single cell data")
   sc.pp.log1p(train_x)
-  # Convert to DataFrame
-  train_x = pd.DataFrame(train_x.X, columns=train_x.var.index)
 
   ### Apply DESeq2 normalization to bulk data (test_x) by default
   print('......applying DESeq2 normalization to bulk data')
@@ -90,7 +92,7 @@ def ProcessInputData(
   ### Plotting the distribution expression of training and test data before scaling
   colors = sns.color_palette('RdYlBu', 10)
   fig = plt.figure()
-  sns.histplot(data=np.mean(train_x, axis=0), kde=True, color=colors[3], edgecolor=None)
+  sns.histplot(data=np.mean(train_x.X, axis=0), kde=True, color=colors[3], edgecolor=None)
   sns.histplot(data=np.mean(test_x, axis=0), kde=True, color=colors[7], edgecolor=None)
   plt.legend(title='datatype', labels=['trainingdata', 'testdata'])
   plt.show()
@@ -98,14 +100,14 @@ def ProcessInputData(
   if scaler=='ss':
     print("......Using standard scaler")
     ss = StandardScaler()
-    scaled_train_x = ss.fit_transform(train_x.T).T
+    scaled_train_x = ss.fit_transform(train_x.X.T).T
     scaled_test_x = ss.fit_transform(test_x.T).T
-
+    # scaled_train_x = sc.pp.scale(train_x, zero_center=False, max_value=np.max(scaled_test_x), copy=True).X
 
   elif scaler == 'mms':
     print("......Using minmax scaler")
     mms = MinMaxScaler()
-    scaled_train_x = mms.fit_transform(train_x.T).T
+    scaled_train_x = mms.fit_transform(train_x.X.T).T
     scaled_test_x = mms.fit_transform(test_x.T).T
 
   ## Plotting the distribution expression of training and test data after scaling
