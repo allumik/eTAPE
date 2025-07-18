@@ -10,101 +10,129 @@ import pandas as pd
 from .model import eTAPE, CustomDataset, device
 from .utils import showloss
 
-def _training_stage(model, train_loader, optimizer, epochs=128):
-  """Internal function for the main training loop with dynamic loss weighting."""
+def _training_stage(model, train_loader, optimizer_main, optimizer_adv, epochs=128, adv_weight=0.5):
+  """Internal function for the adversarial training loop."""
   model.train()
   model.state = 'train'
   
-  deconv_losses, recon_losses, regr_losses = [], [], []
+  deconv_losses, recon_losses, regr_losses, adv_losses = [], [], [], []
   
+  len_dataloader = len(train_loader)
   for i in tqdm(range(epochs), desc="Training Epochs"):
     for k, (data, label, reg_target) in enumerate(train_loader):
-      optimizer.zero_grad()
-      x_recon, cell_prop, sigm, regression_output = model(data)
+      # Calculate alpha for the GRL, progressing from 0 to 1
+      p = float(k + i * len_dataloader) / (epochs * len_dataloader)
+      alpha = 2. / (1. + np.exp(-5 * p)) - 1
+
+      # --- Train Main Model and Adversary ---
+      optimizer_main.zero_grad()
+      optimizer_adv.zero_grad()
       
-      # Calculate the raw, unweighted losses
-      deconv_loss_raw = F.l1_loss(cell_prop, label)
-      recon_loss_raw = F.l1_loss(x_recon, data)
-      regr_loss_raw = F.mse_loss(regression_output, reg_target)
+      x_recon, prop_pred, _, time_pred, adv_pred = model(data, alpha)
       
-      # Apply uncertainty weighting to balance the tasks
-      precision_deconv = torch.exp(-model.log_var_deconv)
-      loss_deconv = precision_deconv * deconv_loss_raw + model.log_var_deconv
+      # Main model losses
+      loss_recon = F.l1_loss(x_recon, data)
+      loss_deconv = F.l1_loss(prop_pred, label) 
+      loss_regr = F.mse_loss(time_pred, reg_target)
+      
+      # Adversarial loss
+      loss_adv = F.mse_loss(adv_pred, reg_target)
+      
+      # Combined loss for the main model components
+      # The GRL ensures that loss_adv pushes the encoder in the opposite direction
+      total_loss = loss_recon + loss_deconv + loss_regr + (adv_weight * loss_adv)
+      
+      total_loss.backward()
+      
+      optimizer_main.step()
+      optimizer_adv.step()
 
-      precision_recon = torch.exp(-model.log_var_recon)
-      loss_recon = precision_recon * recon_loss_raw + model.log_var_recon
+      deconv_losses.append(loss_deconv.cpu().detach().numpy())
+      recon_losses.append(loss_recon.cpu().detach().numpy())
+      regr_losses.append(loss_regr.cpu().detach().numpy())
+      adv_losses.append(loss_adv.cpu().detach().numpy())
 
-      precision_regr = torch.exp(-model.log_var_regr)
-      loss_regr = precision_regr * regr_loss_raw + model.log_var_regr
-
-      # The total loss is the sum of the weighted losses
-      batch_loss = loss_deconv + loss_recon + loss_regr
-      batch_loss.backward()
-      optimizer.step()
-
-      # Store the raw losses for monitoring purposes
-      deconv_losses.append(deconv_loss_raw.cpu().detach().numpy())
-      recon_losses.append(recon_loss_raw.cpu().detach().numpy())
-      regr_losses.append(regr_loss_raw.cpu().detach().numpy())
-
-  return model, deconv_losses, recon_losses, regr_losses
+  return model, deconv_losses, recon_losses, regr_losses, adv_losses
 
 def _adaptive_stage(model, data, optimizerD, optimizerE, step=10, max_iter=5):
-  """Internal function for the adaptive fine-tuning stage."""
+  """Fine-tuning stage for a single bulk sample."""
+  # FIX: Convert numpy array to torch tensor
   data = torch.from_numpy(data).float().to(device)
-  model.eval()
-  model.state = 'test'
-  _, ori_pred, ori_sigm, ori_regr = model(data)
-  ori_sigm = ori_sigm.detach()
-  ori_pred = ori_pred.detach()
-  ori_regr = ori_regr.detach()
-  model.state = 'train'
   
-  for k in range(max_iter):
-    model.train()
-    for i in range(step):
-      optimizerD.zero_grad()
-      x_recon, _, sigm, _ = model(data)
-      batch_loss = F.l1_loss(x_recon, data) + F.l1_loss(sigm, ori_sigm)
-      batch_loss.backward()
-      optimizerD.step()
+  model.train() # Set to train for adaptation
+  model.state = 'train'
 
-    for i in range(step):
-      optimizerE.zero_grad()
-      x_recon, pred, _, regr = model(data)
-      loss_pred = F.l1_loss(ori_pred, pred)
-      loss_recon = F.l1_loss(x_recon, data)
-      loss_regr = F.l1_loss(ori_regr, regr) # Using L1 here for consistency in adaptive stage
-      batch_loss = loss_pred + loss_recon + loss_regr
-      batch_loss.backward()
-      optimizerE.step()
+  # Get original predictions to use as targets for adaptation
+  with torch.no_grad():
+      _, _, ori_pred, ori_regr, _ = model(data)
+      ori_pred = ori_pred.detach()
+      ori_sigm = model.sigmatrix().detach()
+
+  for k in range(max_iter):
+      # Fine-tune decoder (signature matrix)
+      for _ in range(step):
+          optimizerD.zero_grad()
+          latent_vec = model.encoder(data)
+          z_prop = latent_vec[:, :model.prop_dim]
+          sigm = model.sigmatrix()
+          x_recon = torch.mm(z_prop, sigm)
+          loss = F.l1_loss(x_recon, data) + F.l1_loss(sigm, ori_sigm)
+          loss.backward()
+          optimizerD.step()
+
+      # Fine-tune encoder (proportion prediction)
+      for _ in range(step):
+          optimizerE.zero_grad()
+          _, pred, _, _, _ = model(data)
+          latent_vec = model.encoder(data)
+          z_prop = latent_vec[:, :model.prop_dim]
+          x_recon = torch.mm(z_prop, model.sigmatrix())
+          loss = F.l1_loss(x_recon, data) + F.l1_loss(pred, ori_pred)
+          loss.backward()
+          optimizerE.step()
 
   model.eval()
   model.state = 'test'
-  _, pred, sigm, regr = model(data)
-  return sigm.cpu().detach().numpy(), pred.detach().cpu().numpy(), regr.detach().cpu().numpy()
+  _, _, final_pred, final_regr, _ = model(data)
+  final_sigm = model.sigmatrix()
+  
+  return final_sigm.cpu().detach().numpy(), final_pred.detach().cpu().numpy(), final_regr.detach().cpu().numpy()
+
 
 def train_model(train_x, train_y, train_reg_target,
-                batch_size=128, epochs=128, model_name=None):
-  """Trains the eTAPE model."""
+                batch_size=128, epochs=128, adv_weight=0.5, model_name=None):
+  """Trains the adversarial eTAPE model."""
+  n_cell_types = train_y.shape[1]
+  prop_dim = 64 
+
   train_dataset = CustomDataset(train_x, train_y, train_reg_target)
   train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True)
   
-  model = eTAPE(train_x.shape[1], train_y.shape[1]).to(device)
-  optimizer = Adam(model.parameters(), lr=1e-4)
+  model = eTAPE(train_x.shape[1], n_cell_types, prop_dim=prop_dim).to(device)
   
-  print('Start training')
-  model, deconv_loss, recon_loss, regr_loss = _training_stage(
-      model, train_loader, optimizer, epochs=epochs
+  optimizer_main = Adam(
+      list(model.encoder.parameters()) + 
+      list(model.decoder.parameters()) + 
+      list(model.regressor.parameters()) +
+      list(model.proportion_head.parameters()), 
+      lr=1e-4
+  )
+  optimizer_adv = Adam(model.adversary.parameters(), lr=1e-6)
+  
+  print('Start adversarial training')
+  model, deconv_loss, recon_loss, regr_loss, adv_loss = _training_stage(
+      model, train_loader, optimizer_main, optimizer_adv, epochs=epochs, adv_weight=adv_weight
   )
   print('Training is done')
 
-  print('Deconvolution Loss (Cell Fraction Prediction):')
+  print('Deconvolution Loss (prop_pred vs. target):')
   showloss(deconv_loss)
   print('Reconstruction Loss:')
   showloss(recon_loss)
   print('Regression Loss:')
   showloss(regr_loss)
+  print('Adversarial Loss:')
+  showloss(adv_loss)
 
   if model_name is not None:
     print(f'Model is saved to {model_name}')
@@ -117,36 +145,33 @@ def predict_model(test_x, genename, celltypes, samplename, model):
   n_samples = test_x.shape[0]
   
   all_cell_props = np.zeros((n_samples, len(celltypes)))
-  # The regression head now outputs 2 values per cell type
   all_head_preds = np.zeros((n_samples, len(celltypes) * 2))
-  TestSigmList = np.zeros((n_samples, len(celltypes), len(genename)))
+  TestSigmList = np.zeros((n_samples, model.prop_dim, len(genename)))
 
   print('Start high-definition prediction for each sample')
   for i in tqdm(range(n_samples), desc="Predicting Samples"):
     sample_x = test_x[i, :].reshape(1, -1)
     
-    decoder_parameters = [{'params': [p for n, p in model.named_parameters() if 'decoder' in n]}]
-    encoder_parameters = [{'params': [p for n, p in model.named_parameters() if 'encoder' in n]}]
-    optimizerD = torch.optim.Adam(decoder_parameters, lr=1e-4)
-    optimizerE = torch.optim.Adam(encoder_parameters, lr=1e-4)
+    decoder_params = [{'params': model.decoder.parameters()}]
+    encoder_params = [{'params': model.encoder.parameters()}]
+
+    optimizerD = torch.optim.Adam(decoder_params, lr=1e-4)
+    optimizerE = torch.optim.Adam(encoder_params, lr=1e-4)
     
-    # Adaptive stage does not use dynamic loss weighting, keeping its logic separate
     sigm, cell_prop, head_pred = _adaptive_stage(model, sample_x, optimizerD, optimizerE, step=50, max_iter=3)
     
     TestSigmList[i, :, :] = sigm
-    all_cell_props[i, :] = cell_prop
-    all_head_preds[i, ...] = np.squeeze(head_pred, axis=0)
+    
+    all_cell_props[i, :] = np.squeeze(cell_prop, axis=0)
+    all_head_preds[i, :] = np.squeeze(head_pred, axis=0)
   
   TestPred = pd.DataFrame(all_cell_props, columns=celltypes, index=samplename)
-  CellTypeSigm = {}
-  for i in range(len(celltypes)):
-    cellname = celltypes[i]
-    sigm = TestSigmList[:,i,:]
-    sigm = pd.DataFrame(sigm, columns=genename, index=samplename)
-    CellTypeSigm[cellname] = sigm
+  
+  CellTypeSigm = pd.DataFrame(TestSigmList[0].T, columns=[f'Latent_{i}' for i in range(model.prop_dim)], index=genename)
 
   print('Prediction is done')
   return CellTypeSigm, TestPred, all_head_preds
+
 
 def reproducibility(seed=1):
   """Sets random seeds for reproducibility."""

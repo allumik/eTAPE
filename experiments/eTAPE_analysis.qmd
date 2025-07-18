@@ -53,11 +53,12 @@ train_y = np.load(os.path.join(data_dir, "train_y.npy"))
 input_dim = train_x.shape[1]
 output_dim = train_y.shape[1]
 
-DEVICE = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-model = eTAPE(input_dim, output_dim).to(DEVICE)
-model_path = os.path.join(data_dir, "eTAPE_model.pth")
-model.load_state_dict(torch.load(model_path, map_location=DEVICE))
-model.eval()
+## Not really needed, but keeping for consistency
+# DEVICE = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+# model = eTAPE(input_dim, output_dim).to(DEVICE)
+# model_path = os.path.join(data_dir, "eTAPE_model.pth")
+# model.load_state_dict(torch.load(model_path, map_location=DEVICE))
+# model.eval()
 
 print("Model and results loaded successfully.")
 ```
