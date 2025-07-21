@@ -1,4 +1,4 @@
-name: tape_env
+name: etape
 channels:
   - pytorch
   - conda-forge
