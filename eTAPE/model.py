@@ -3,26 +3,10 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 import warnings
-from torch.autograd import Function
 from torch.utils.data import Dataset
 
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 warnings.filterwarnings("ignore")
-
-class GradientReversalFunction(Function):
-  """
-  Gradient Reversal Layer from DANN paper.
-  (https://arxiv.org/abs/1505.07818)
-  """
-  @staticmethod
-  def forward(ctx, x, alpha):
-    ctx.alpha = alpha
-    return x.view_as(x)
-
-  @staticmethod
-  def backward(ctx, grad_output):
-    output = grad_output.neg() * ctx.alpha
-    return output, None
 
 def initialize_weight(m):
   """
@@ -35,113 +19,89 @@ def initialize_weight(m):
 
 class eTAPE(nn.Module):
   """
-  eTAPE model with Adversarial Disentanglement.
+  eTAPE model as a β-VAE with dynamic loss weighting.
   """
-  def __init__(self, input_dim, n_cell_types, prop_dim=64):
+  def __init__(self, input_dim, n_cell_types, prop_dim=64, time_dim=64):
     super().__init__()
-    self.name = 'eTAPE'
+    self.name = 'eTAPE_bVAE_dynamic'
     self.state = 'train'
-    self.inputdim = input_dim
+    self.input_dim = input_dim
     self.n_cell_types = n_cell_types
     self.prop_dim = prop_dim
-    self.time_dim = prop_dim # Keep proportion and time dimensions equal
+    self.time_dim = time_dim
+    self.latent_dim = prop_dim + time_dim
 
-    # Encoder: Maps input to a combined latent space
-    self.encoder = nn.Sequential(
-      nn.Dropout(.1),
-      nn.Linear(self.inputdim, 512),
+    # Deeper Encoder
+    self.encoder_fc = nn.Sequential(
+      nn.Linear(self.input_dim, 512),
       nn.ReLU(),
-      nn.Dropout(.1),
+      nn.Dropout(0.1),
       nn.Linear(512, 256),
       nn.ReLU(),
-      nn.Dropout(.1),
+      nn.Dropout(0.1),
       nn.Linear(256, 128),
       nn.ReLU(),
-      nn.Dropout(.1),
-      nn.Linear(128, self.prop_dim + self.time_dim) # Combined latent space
+      nn.Dropout(0.1)
     )
+    self.fc_mu = nn.Linear(128, self.latent_dim)
+    self.fc_log_var = nn.Linear(128, self.latent_dim)
 
-    # Head to predict cell proportions from the proportion latent space
-    self.proportion_head = nn.Linear(self.prop_dim, self.n_cell_types)
-
-    # Decoder: Reconstructs from the proportion latent space (z_prop)
-    self.decoder = nn.Sequential(
-      nn.Linear(self.prop_dim, 64, bias=False),
-      nn.Linear(64, 128, bias=False),
-      nn.Linear(128, 256, bias=False),
-      nn.Linear(256, 512, bias=False),
-      nn.Linear(512, self.inputdim, bias=False),
+    # Prediction Heads
+    self.proportion_head = nn.Sequential(
+        nn.Linear(self.prop_dim, 128),
+        nn.ReLU(),
+        nn.Linear(128, self.n_cell_types)
     )
-
-    # Regressor: Predicts time from the time latent space (z_time)
     self.regressor = nn.Sequential(
       nn.Linear(self.time_dim, 128),
       nn.ReLU(),
-      nn.Linear(128, 64),
-      nn.ReLU(),
-      nn.Linear(64, self.n_cell_types * 2), # Predict sin/cos for each cell type
+      nn.Linear(128, self.n_cell_types * 2),
       nn.Tanh()
     )
     
-    # Adversary: Tries to predict time from the proportion latent space (z_prop)
-    self.adversary = nn.Sequential(
-        nn.Linear(self.prop_dim, 128),
-        nn.ReLU(),
-        nn.Linear(128, self.n_cell_types * 2),
-        nn.Tanh()
+    # Deeper Decoder
+    self.decoder = nn.Sequential(
+      nn.Linear(self.latent_dim, 128),
+      nn.ReLU(),
+      nn.Linear(128, 256),
+      nn.ReLU(),
+      nn.Linear(256, 512),
+      nn.ReLU(),
+      nn.Linear(512, self.input_dim)
     )
+
+    # Learnable parameters for dynamic loss weighting
+    self.log_var_recon = nn.Parameter(torch.zeros(1))
+    self.log_var_deconv = nn.Parameter(torch.zeros(1))
+    self.log_var_regr = nn.Parameter(torch.zeros(1))
+    self.log_var_kld = nn.Parameter(torch.zeros(1))
 
     self.apply(initialize_weight)
 
-  def sigmatrix(self):
-    # The signature matrix is the effective weight of the decoder
-    # Note: This is a conceptual signature. The decoder's input is a latent vector, not fractions.
-    # To get a GxK matrix, we need to compose the weights.
-    weight_matrices = [layer.weight.T for layer in self.decoder if isinstance(layer, nn.Linear)]
-    sigmatrix = torch.mm(weight_matrices[0], weight_matrices[1])
-    sigmatrix = torch.mm(sigmatrix, weight_matrices[2])
-    sigmatrix = torch.mm(sigmatrix, weight_matrices[3])
-    sigmatrix = torch.mm(sigmatrix, weight_matrices[4])
-    return F.relu(sigmatrix)
+  def encode(self, x):
+    h = self.encoder_fc(x)
+    return self.fc_mu(h), self.fc_log_var(h)
 
-  def refraction(self, x):
-    x_sum = torch.sum(x, dim=1, keepdim=True)
-    return x / (x_sum + 1e-8)
+  def reparameterize(self, mu, log_var):
+    std = torch.exp(0.5 * log_var)
+    eps = torch.randn_like(std)
+    return mu + eps * std
 
-  def forward(self, x, alpha=1.0):
-    # 1. Encode input to combined latent space
-    latent_vec = self.encoder(x)
+  def forward(self, x):
+    mu, log_var = self.encode(x)
+    z = self.reparameterize(mu, log_var)
     
-    # 2. Split latent space
-    z_prop = latent_vec[:, :self.prop_dim]
-    z_time = latent_vec[:, self.prop_dim:]
+    z_prop = z[:, :self.prop_dim]
+    z_time = z[:, self.prop_dim:]
 
-    # 3. Deconvolution Pathway
-    # Predict explicit proportions for the deconvolution loss
-    prop_pred = self.proportion_head(z_prop)
-    
-    # Reconstruct from the latent proportion vector z_prop
-    sigmatrix = self.sigmatrix()
-    x_recon = torch.mm(z_prop, sigmatrix)
-
-    # 4. Time Pathway
+    prop_pred_logits = self.proportion_head(z_prop)
     time_pred = self.regressor(z_time)
-    
-    # 5. Adversarial Pathway
-    reversed_z_prop = GradientReversalFunction.apply(z_prop, alpha)
-    adv_pred = self.adversary(reversed_z_prop)
+    x_recon = self.decoder(z)
+    prop_pred_softmax = F.softmax(prop_pred_logits, dim=1)
 
-    # During inference, apply relu and refraction to get final fractions
-    final_prop_pred = prop_pred
-    if self.state == 'test':
-      final_prop_pred = F.relu(prop_pred)
-      final_prop_pred = self.refraction(final_prop_pred)
-
-    return x_recon, prop_pred, final_prop_pred, time_pred, adv_pred
-
+    return x_recon, prop_pred_logits, prop_pred_softmax, time_pred, mu, log_var
 
 class CustomDataset(Dataset):
-  """Custom PyTorch Dataset for eTAPE."""
   def __init__(self, X, Y, head_target):
     self.X = X
     self.Y = Y

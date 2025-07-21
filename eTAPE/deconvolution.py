@@ -9,10 +9,9 @@ from .model import eTAPE
 def Deconvolution(necessary_data, real_bulk, train_reg_target, sep='\t', variance_threshold=0.98,
                   scaler='mms', d_prior=None,
                   save_model_name=None, sparse=True,
-                  batch_size=128, epochs=128, seed=0,
-                  adv_weight=0.5):
+                  batch_size=128, epochs=128, seed=0):
     """
-    Performs deconvolution of bulk RNA-seq data using the adversarial eTAPE model.
+    Performs deconvolution of bulk RNA-seq data using the dynamic β-VAE eTAPE model.
     
     :param necessary_data: Path to single-cell data (.txt or .h5ad), or a pandas DataFrame/AnnData object.
     :param real_bulk: Path to bulk RNA-seq data, or a pandas DataFrame.
@@ -26,9 +25,8 @@ def Deconvolution(necessary_data, real_bulk, train_reg_target, sep='\t', varianc
     :param batch_size: Batch size for training.
     :param epochs: Number of training epochs.
     :param seed: Random seed for reproducibility.
-    :param adv_weight: Weight for the adversarial loss component.
     :return: A tuple containing:
-             - Dictionary of signature matrices for each cell type.
+             - None (Signature matrix is not explicit in this model).
              - DataFrame of predicted cell fractions.
              - Numpy array of predicted regression values.
     """
@@ -54,8 +52,7 @@ def Deconvolution(necessary_data, real_bulk, train_reg_target, sep='\t', varianc
     reproducibility(seed)
     model = train_model(train_x, train_y, train_reg_target, 
                         batch_size=batch_size, epochs=epochs,
-                        model_name=save_model_name,
-                        adv_weight=adv_weight)
+                        model_name=save_model_name)
 
     print('Using high-resolution mode for prediction.')
     
