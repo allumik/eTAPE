@@ -7,15 +7,24 @@ from .utils import ProcessInputData, deseq2_normalize
 from .train import train_model, predict_model, reproducibility
 from .model import eTAPE
 
-def encode_stage_targets(stages, n_cell_types, period=6):
+def normalize_stage_targets(stages, n_cell_types, period=6):
     """
-    Encodes stage labels (0..period-1) into sin/cos targets.
-    Returns shape (N_Samples, N_CellTypes * 2)
+    Normalizes stage labels (0..period-1) into scalar [0, 1] targets.
+    Returns shape (N_Samples, N_CellTypes * 1)
     """
-    sin_val = np.sin(2 * np.pi * stages / period)
-    cos_val = np.cos(2 * np.pi * stages / period)
-    targets = np.stack([sin_val, cos_val], axis=1)
+    # Normalize to [0, 1] range
+    # e.g., if period=6, max stage is 5. 5/6 = 0.83.
+    # We might want to divide by (period-1) to reach full 1.0, 
+    # but dividing by period keeps the cyclic interval spacing correct.
+    norm_val = stages / float(period)
+    
+    # (N_Samples, 1)
+    targets = norm_val.reshape(-1, 1)
+    
+    # Repeat for each cell type: (N_Samples, N_CellTypes, 1)
     targets_expanded = np.repeat(targets[:, np.newaxis, :], n_cell_types, axis=1)
+    
+    # Flatten last two dims: (N_Samples, N_CellTypes * 1)
     return targets_expanded.reshape(len(stages), -1)
 
 def Deconvolution(necessary_data, real_bulk, stage_col='cyclephase_class', sep='\t', variance_threshold=0.98,
@@ -25,7 +34,7 @@ def Deconvolution(necessary_data, real_bulk, stage_col='cyclephase_class', sep='
                   sampling_method='dirichlet', noise_fraction=0.05):
     """
     Performs deconvolution using the eTAPE Dual VAE model.
-    Updated with Dirichlet sampling and noise injection to prevent mode collapse.
+    Updated for Scalar Regression (removed Sine/Cos).
     """
     # 1. Load Single-Cell Data
     if isinstance(necessary_data, str):
@@ -43,12 +52,11 @@ def Deconvolution(necessary_data, real_bulk, stage_col='cyclephase_class', sep='
     
     if stage_col in sc_adata.obs:
         stages = sc_adata.obs[stage_col].values.astype(float)
-        sin_val = np.sin(2 * np.pi * stages / 6)
-        cos_val = np.cos(2 * np.pi * stages / 6)
-        train_reg_target = np.stack([sin_val, cos_val], axis=1)
+        # Normalize directly for SC targets (N, 1)
+        train_reg_target = (stages / 6.0).reshape(-1, 1)
     else:
         print(f"Warning: '{stage_col}' not found in SC data. Using zeros for SC stage targets.")
-        train_reg_target = np.zeros((sc_adata.n_obs, 2))
+        train_reg_target = np.zeros((sc_adata.n_obs, 1))
         
     if 'celltype' not in sc_adata.obs:
         raise ValueError("'celltype' column required in SC data.")
@@ -66,16 +74,14 @@ def Deconvolution(necessary_data, real_bulk, stage_col='cyclephase_class', sep='
         ProcessInputData(sc_adata_for_proc, real_bulk, sep=sep,
                          variance_threshold=variance_threshold, scaler=scaler)
 
-    # 3. Generate Simulated Pseudobulk Data (With Improvement)
+    # 3. Generate Simulated Pseudobulk Data
     print(f"Generating Simulated Pseudobulk Data (Method: {sampling_method}, Noise: {noise_fraction})...")
     
-    # Note: We pass original sc_adata, but simulation will return an object
-    # potentially with an extra 'Unknown_Noise' column in .obs if noise_fraction > 0
     sim_bulk_adata = generate_simulated_data(
         sc_adata, 
-        samplenum=3000, # Increased sample number for better coverage
+        samplenum=3000, 
         stage_col=stage_col,
-        sampling_method=sampling_method, # Dirichlet prevents single-type dominance
+        sampling_method=sampling_method,
         noise_fraction=noise_fraction
     )
     
@@ -94,36 +100,25 @@ def Deconvolution(necessary_data, real_bulk, stage_col='cyclephase_class', sep='
         s = StandardScaler()
         bulk_train_x = s.fit_transform(sim_bulk_log)
         
-    # bulk_train_y comes from simulation .obs
-    # If noise was added, this includes "Unknown_Noise" column
     sim_celltypes = sim_bulk_adata.obs.columns.tolist()
-    # Remove stage_col from list if present
     if stage_col in sim_celltypes: sim_celltypes.remove(stage_col)
     
     bulk_train_y = sim_bulk_adata.obs[sim_celltypes].values
     
-    # IMPORTANT: The SC training data (sc_train_y) might have fewer columns than bulk_train_y
-    # if noise was added. We need to pad sc_train_y with a zero column for "Unknown_Noise"
-    # so the model architecture matches.
     if noise_fraction > 0:
         print("Adapting Single-Cell targets for Noise class...")
-        # Add column of zeros to sc_train_y for the noise class
-        # Assuming "Unknown_Noise" is the last column in sim_celltypes
         sc_zeros = np.zeros((sc_train_y.shape[0], 1))
         sc_train_y = np.hstack([sc_train_y, sc_zeros])
-        
-        # Also need to update targets for SC regression
-        # The model expects n_cell_types output for regression too
-        # We can pad train_reg_target? No, the regressor output size is fixed by n_cell_types
-        pass
 
-    # 5. Prepare Bulk Stage Targets
+    # 5. Prepare Bulk Stage Targets (Scalar)
     if stage_col in sim_bulk_adata.obs:
         stages = sim_bulk_adata.obs[stage_col].values.astype(float)
         stages = np.nan_to_num(stages, nan=0)
-        bulk_train_c = encode_stage_targets(stages, len(sim_celltypes))
+        # Use new scalar normalization function
+        bulk_train_c = normalize_stage_targets(stages, len(sim_celltypes))
     else:
-        bulk_train_c = np.zeros((len(bulk_train_x), len(sim_celltypes) * 2))
+        # Shape is (N, C * 1)
+        bulk_train_c = np.zeros((len(bulk_train_x), len(sim_celltypes)))
 
     print(f'SC Train shape: {sc_train_x.shape}')
     print(f'SC Targets shape: {sc_train_y.shape}')
@@ -140,8 +135,6 @@ def Deconvolution(necessary_data, real_bulk, stage_col='cyclephase_class', sep='
 
     print('Using Bulk Encoder for prediction.')
     
-    # When predicting, the model will output columns including "Unknown_Noise"
-    # We pass the simulation celltypes (which includes noise)
     CellTypeSigm, Pred, HeadPred = \
         predict_model(test_x=real_bulk_x, genename=genename, celltypes=sim_celltypes, 
                       samplename=samplename, model=model)
