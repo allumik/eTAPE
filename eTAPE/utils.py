@@ -1,10 +1,101 @@
 import anndata
 import numpy as np
 import pandas as pd
-import scanpy as sc
-import seaborn as sns
-import matplotlib.pyplot as plt
+from scipy.sparse import issparse, diags
 from sklearn.preprocessing import MinMaxScaler, StandardScaler
+
+
+def filter_genes_by_counts(adata, min_counts):
+  """Filters genes by a minimum total count.
+  
+  Arguments:
+    adata: An AnnData object.
+    min_counts: The minimum number of counts for a gene to be kept.
+  
+  Returns:
+    A new AnnData object with filtered genes.
+  """
+  gene_counts = np.array(adata.X.sum(axis=0)).flatten()
+  gene_mask = gene_counts >= min_counts
+  return adata[:, gene_mask].copy()
+
+
+def filter_genes_by_cells(adata, min_cells):
+  """Filters genes based on the number of cells they are expressed in.
+  
+  Arguments:
+    adata: An AnnData object.
+    min_cells: The minimum number of cells a gene must be expressed in to be kept.
+  
+  Returns:
+    A new AnnData object with filtered genes.
+  """
+  cells_per_gene = np.array((adata.X > 0).sum(axis=0)).flatten()
+  gene_mask = cells_per_gene >= min_cells
+  return adata[:, gene_mask].copy()
+
+
+def normalize_total(adata, target_sum=1e6, exclude_highly_expressed=True, max_fraction=0.05):
+  """Normalizes total counts per cell.
+
+  Arguments:
+    adata: An AnnData object.
+    target_sum: The target total count for each cell after normalization.
+    exclude_highly_expressed: Whether to exclude highly expressed genes from size factor calculation.
+    max_fraction: The fraction of total counts a gene can have in a cell to be considered highly expressed.
+
+  Returns:
+    An AnnData object with the normalized data in .X.
+  """
+  X = adata.X
+  
+  if not np.issubdtype(X.dtype, np.floating):
+    X = X.astype(np.float32)
+
+  counts_per_cell = np.array(X.sum(axis=1)).flatten()
+  
+  if exclude_highly_expressed:
+    X_dense = X.toarray() if issparse(X) else np.array(X)
+    # Avoid division by zero for cells with no counts
+    counts_per_cell_safe = np.where(counts_per_cell == 0, 1, counts_per_cell)
+    # Identify genes that are highly expressed in any cell
+    is_highly_expressed = np.any(X_dense / counts_per_cell_safe[:, np.newaxis] > max_fraction, axis=0)
+    gene_subset = ~is_highly_expressed
+    # Recalculate counts per cell using only non-highly-expressed genes
+    counts_per_cell = np.array(X[:, gene_subset].sum(axis=1)).flatten()
+  
+  # Calculate size factors, handling division by zero for cells with zero counts
+  size_factors = np.full(counts_per_cell.shape, 0.0)
+  np.divide(counts_per_cell, target_sum, out=size_factors, where=counts_per_cell > 0)
+
+  # Apply normalization by multiplying by the inverse of the size factors
+  scaling_vector = np.where(size_factors > 0, 1.0 / size_factors, 1.0)
+
+  if issparse(adata.X):
+    scaler = diags(scaling_vector)
+    adata.X = scaler @ X
+  else:
+    # Use broadcasting for dense arrays
+    adata.X = X * scaling_vector[:, np.newaxis]
+  
+  return adata
+
+
+def log1p(adata):
+  """Computes log(X + 1) on the data matrix.
+
+  Arguments:
+    adata: An AnnData object.
+  
+  Returns:
+    The AnnData object with log-transformed data in .X.
+  """
+  if issparse(adata.X):
+    # Apply log1p only to the non-zero elements for sparse matrices
+    adata.X.data = np.log1p(adata.X.data)
+  else:
+    adata.X = np.log1p(adata.X)
+  return adata
 
 
 def deseq2_normalize(data:pd.DataFrame)->pd.DataFrame:
@@ -59,8 +150,8 @@ def ProcessInputData(
   ### find intersected genes
   print('Finding intersected genes...')
   print("......filtering out under and over expressed genes in both datasets")
-  sc.pp.filter_genes(train_x, min_counts=100, inplace=True)
-  sc.pp.filter_genes(train_x, min_cells=10, inplace=True)
+  train_x = filter_genes_by_counts(train_x, min_counts=100)
+  train_x = filter_genes_by_cells(train_x, min_cells=10)
   test_x = test_x.loc[:, (test_x.sum(axis=0) >= 10)]
   print("......finding intersected genes")
   inter = train_x.var_names.intersection(test_x.columns)
@@ -75,9 +166,9 @@ def ProcessInputData(
 
   print('Normalizing...')
   print("......normalize the single cell data")
-  sc.pp.normalize_total(train_x, target_sum=sc_target_sum, exclude_highly_expressed=True)
+  train_x = normalize_total(train_x, target_sum=sc_target_sum, exclude_highly_expressed=True)
   print("......log1p the single cell data")
-  sc.pp.log1p(train_x)
+  train_x = log1p(train_x)
 
   ### Apply DESeq2 normalization to bulk data (test_x) by default
   print('......applying DESeq2 normalization to bulk data')
@@ -88,35 +179,26 @@ def ProcessInputData(
   # Drop any columns that became all NaN (if a gene was removed during normalization)
   test_x.dropna(axis=1, how='all', inplace=True)
 
-
-  ### Plotting the distribution expression of training and test data before scaling
-  colors = sns.color_palette('RdYlBu', 10)
-  fig = plt.figure()
-  sns.histplot(data=np.mean(train_x.X, axis=0), kde=True, color=colors[3], edgecolor=None)
-  sns.histplot(data=np.mean(test_x, axis=0), kde=True, color=colors[7], edgecolor=None)
-  plt.legend(title='datatype', labels=['trainingdata', 'testdata'])
-  plt.show()
-
+  # Store data for visualization before scaling
+  unscaled_train_x = train_x.X.toarray() if issparse(train_x.X) else train_x.X.copy()
+  unscaled_test_x = test_x.copy()
+  
   if scaler=='ss':
     print("......Using standard scaler")
     ss = StandardScaler()
-    scaled_train_x = ss.fit_transform(train_x.X.T).T
+    scaled_train_x = ss.fit_transform(unscaled_train_x.T).T
     scaled_test_x = ss.fit_transform(test_x.T).T
-    # scaled_train_x = sc.pp.scale(train_x, zero_center=False, max_value=np.max(scaled_test_x), copy=True).X
 
   elif scaler == 'mms':
     print("......Using minmax scaler")
     mms = MinMaxScaler()
-    scaled_train_x = mms.fit_transform(train_x.X.T).T
+    scaled_train_x = mms.fit_transform(unscaled_train_x.T).T
     scaled_test_x = mms.fit_transform(test_x.T).T
 
-  ## Plotting the distribution expression of training and test data after scaling
-  sns.histplot(data=np.mean(scaled_train_x, axis=0), kde=True, color=colors[3], edgecolor=None)
-  sns.histplot(data=np.mean(scaled_test_x, axis=0), kde=True, color=colors[7], edgecolor=None)
-  plt.legend(title='datatype', labels=['trainingdata', 'testdata'])
-  plt.show()
-
-  return scaled_train_x, train_y.values, scaled_test_x, genename, celltypes, samplename
+  return (
+    scaled_train_x, train_y.values, scaled_test_x, genename, 
+    celltypes, samplename, unscaled_train_x, unscaled_test_x
+  )
 
 
 def L1error(pred, true):
@@ -153,14 +235,6 @@ def CCCscore(y_pred, y_true, mode='all'):
 def score(pred, label):
   print('L1 error is', L1error(pred, label))
   print('CCC is ', CCCscore(pred, label))
-
-
-def showloss(loss):
-  sns.set_theme()
-  plt.plot(loss)
-  plt.xlabel('iteration')
-  plt.ylabel('loss')
-  plt.show()
 
 
 def transformation(train_x, test_x):

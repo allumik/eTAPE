@@ -95,5 +95,8 @@ np.save(os.path.join(results_dir, "pred_continuous.npy"), HeadPred)
 with open(os.path.join(results_dir, 'CellTypeSigm.pkl'), 'wb') as f:
     pickle.dump(CellTypeSigm, f)
 
+# Save the training history
+model.loss_history.to_pickle(os.path.join(results_dir, "training_history.pkl"))
+
 print("Training and prediction complete. Results saved to ./results/")
 ```

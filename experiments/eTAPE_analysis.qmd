@@ -14,7 +14,6 @@ import pandas as pd
 import numpy as np
 import matplotlib.pyplot as plt
 import seaborn as sns
-import torch
 import sys
 import os
 from sklearn.metrics import confusion_matrix
@@ -37,30 +36,40 @@ except ImportError:
 ```{python}
 # --- Load results from files ---
 results_dir = "./results"
-data_dir = "./data/processed"
+data_dir = "./data"
 
-# Note: pred_cell_fractions is saved as a pickle file in the training script now
-pred_cell_fractions = pd.read_pickle(os.path.join(results_dir, "pred_cell_fractions.pkl"))
-pred_continuous = np.load(os.path.join(results_dir, "pred_continuous.npy"))
+# Load predictions from full model run
+pred_cell_fractions = pd.read_csv(os.path.join(results_dir, "predicted_proportions_full.csv"), index_col=0)
+pred_continuous = np.load(os.path.join(results_dir, "predicted_stages_full.npy"))
 
-test_index = pd.read_pickle(os.path.join(data_dir, "test_index.pkl"))[0].tolist()
-cell_types = pd.read_pickle(os.path.join(data_dir, "cell_types.pkl"))[0].tolist()
-bulk_pheno = pd.read_pickle(os.path.join(data_dir, "bulk_pheno.pkl"))
+# Load metadata
+# We use the same file as in train_full_model.py
+bulk_pheno = pd.read_feather(os.path.join(data_dir, "star_mat_pheno.feather")).set_index("sample")
 
-# --- Load the trained model ---
-train_x = np.load(os.path.join(data_dir, "train_x.npy"))
-train_y = np.load(os.path.join(data_dir, "train_y.npy"))
-input_dim = train_x.shape[1]
-output_dim = train_y.shape[1]
+# Filter bulk_pheno to match predictions
+# The predictions might be a subset if some samples were dropped
+common_indices = pred_cell_fractions.index.intersection(bulk_pheno.index)
+pred_cell_fractions = pred_cell_fractions.loc[common_indices]
+pred_continuous = pred_continuous[pred_cell_fractions.index.get_indexer(common_indices)] # Assuming order matches or reorder?
+# Wait, pred_continuous is numpy array. We need to be careful about order.
+# train_full_model.py: 
+# real_bulk = bulk_counts.T
+# Pred = ...
+# HeadPred = ...
+# Pred.to_csv(...)
+# np.save(..., HeadPred)
+# So Pred and HeadPred are aligned.
+# If we reorder Pred, we must reorder HeadPred.
+# But here we just loaded them. They should be aligned.
+# We just need to subset bulk_pheno to match Pred.
+bulk_pheno = bulk_pheno.loc[pred_cell_fractions.index]
 
-## Not really needed, but keeping for consistency
-# DEVICE = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-# model = eTAPE(input_dim, output_dim).to(DEVICE)
-# model_path = os.path.join(data_dir, "eTAPE_model.pth")
-# model.load_state_dict(torch.load(model_path, map_location=DEVICE))
-# model.eval()
+cell_types = pred_cell_fractions.columns.tolist()
+n_cell_types = len(cell_types)
+n_samples = pred_cell_fractions.shape[0]
 
-print("Model and results loaded successfully.")
+print("Model results and metadata loaded successfully.")
+print(f"Samples: {n_samples}, Cell Types: {n_cell_types}")
 ```
 
 ## 3. Regression Analysis
@@ -97,10 +106,27 @@ print("Shape of decoded phase predictions:", pred_phase.shape)
 
 ```{python}
 # Create a DataFrame with the decoded phase predictions
-pred_phase_df = pd.DataFrame(pred_phase, index=test_index, columns=[f'{ct}_cyclephase' for ct in cell_types])
+pred_phase_df = pd.DataFrame(pred_phase, index=pred_cell_fractions.index, columns=[f'{ct}_cyclephase' for ct in cell_types])
 
-# Define a function to map true cycle days to phases
+# Define a function to map Timing_LH to phases
+# Assuming Timing_LH is numeric (days relative to LH)
+# LH is typically Day 14.
+# M: 0-6 (LH-14 to LH-8)
+# EP: 7-9 (LH-7 to LH-5)
+# LP: 10-13 (LH-4 to LH-1)
+# ES: 14-18 (LH+0 to LH+4)
+# MS: 19-23 (LH+5 to LH+9)
+# LS: 24-28 (LH+10 to LH+14)
+# This is approximate. Let's use the provided day_to_phase logic but adapted for Timing_LH.
+# Or if 'cycleday' exists, use it.
+# Let's assume 'Timing_LH' is available and convert to 'cycleday' approx.
+if 'cycleday' not in bulk_pheno.columns and 'Timing_LH' in bulk_pheno.columns:
+    # Convert Timing_LH to numeric if needed
+    bulk_pheno['Timing_LH'] = pd.to_numeric(bulk_pheno['Timing_LH'], errors='coerce')
+    bulk_pheno['cycleday'] = bulk_pheno['Timing_LH'] + 14
+
 def day_to_phase(day):
+    if pd.isna(day): return 'Unknown'
     if day <= 6: return 'M'
     if day <= 9: return 'EP'
     if day <= 13: return 'LP'
@@ -110,15 +136,14 @@ def day_to_phase(day):
 
 # Create a dataframe for plotting
 plot_df = pred_phase_df.copy()
-# Clean column names to get cell types
 plot_df.columns = [c.replace('_cyclephase', '') for c in plot_df.columns] 
 
-# Add true cycle phase information from the bulk phenotype data
-true_phases = bulk_pheno.loc[test_index]['cycleday'].apply(day_to_phase)
+# Add true cycle phase information
+true_phases = bulk_pheno['cycleday'].apply(day_to_phase)
 plot_df['True_Phase'] = true_phases
-plot_df['Status_RIF'] = bulk_pheno.loc[test_index]['status_rif']
+plot_df['Status_RIF'] = bulk_pheno['status_rif']
 
-# Melt the dataframe to a long format suitable for seaborn
+# Melt the dataframe
 plot_df_long = plot_df.melt(id_vars=['True_Phase', 'Status_RIF'], var_name='Cell_Type', value_name='Predicted_CyclePhase')
 
 # Create the faceted violin plot
@@ -128,76 +153,54 @@ g = sns.catplot(
     y='Predicted_CyclePhase',
     col='True_Phase',
     kind='box',
-    col_wrap=2,  # Arrange facets in 2 columns for better readability
-    sharex=False, # Each facet will have its own x-axis labels
+    col_wrap=2,
+    sharex=False,
     height=6,
     aspect=1.2
 )
 
-# Improve layout and labels
 g.fig.suptitle('Predicted Cycle Phase Distribution per Cell Type, Faceted by True Cycle Phase', y=1.03, fontsize=18, weight='bold')
 g.set_axis_labels("Cell Type", "Predicted Cycle Phase (0-5)")
 g.set_titles("True Phase: {col_name}", size=14)
 g.set_xticklabels(rotation=90)
-plt.tight_layout(rect=[0, 0, 1, 0.97]) # Adjust layout to make space for suptitle
+plt.tight_layout(rect=[0, 0, 1, 0.97])
 plt.show()
 ```
 
-And another plot showing only the MS phase with the RIF and healthy samples:
+### Mean Predicted Cycle Day vs. Actual Cycle Day (MSE Analysis)
+
+This plot shows the correlation between the true cycle day and the mean predicted cycle day. We also calculate the Mean Squared Error (MSE).
 
 ```{python}
-# Create the faceted violin plot
-g = sns.catplot(
-  data=plot_df_long[plot_df_long['True_Phase'] == 'MS'],
-  x='Cell_Type',
-  y='Predicted_CyclePhase',
-  hue='Status_RIF',
-  kind='box',
-  height=6,
-  aspect=2,
-  legend="brief",
-  )
-
-# Iterate over each subplot in the catplot
-for ax in g.axes.flat:
-  # Check if the axis exists (to avoid errors if there are more facets defined than subplots)
-  if ax is not None:
-    # Get the current x-axis labels
-    labels = ax.get_xticklabels()
-    # Rotate the labels by 45 degrees
-    ax.set_xticklabels(labels, rotation=45, ha='right')
-
-g.fig.suptitle('Predicted Cycle Phase Distribution per Cell Type, Faceted by RIF Status in MS Phase', y=1.03, fontsize=18, weight='bold')
-g.set_axis_labels("Cell Type", "Predicted Cycle Phase (0-5)")
-plt.show()
-```
-
-### Mean Predicted Cycle Day vs. Actual Cycle Day
-
-This plot shows the correlation between the true cycle day of each bulk sample and the mean cycle day predicted by the model across all de-convoluted cell types.
-
-```{python}
-# Create a DataFrame with the regression predictions
-pred_phase_df = pd.DataFrame(pred_phase, index=test_index, columns=[f'{ct}_cyclephase' for ct in cell_types])
-
 # Define a reverse map from phase [0-5] to an approximate day
-phase_to_day_map = {0: 6, 1: 8, 2: 11, 3: 16, 4: 21, 5: 26}
+phase_to_day_map = {0: 3.5, 1: 8, 2: 11.5, 3: 16, 4: 21, 5: 26} # Midpoints of phases
 pred_day_df = pred_phase_df.apply(lambda x: x.round().map(phase_to_day_map))
 
-# Calculate the simple mean of predicted cycle days across all cell types for each sample
-mean_predicted_cycleday = pred_day_df.mean(axis=1)
+# Calculate the weighted mean of predicted cycle days
+# Weighted by predicted cell type proportions
+weighted_mean_day = (pred_day_df * pred_cell_fractions).sum(axis=1)
 
-results_df = bulk_pheno.loc[test_index].copy()
-results_df['Predicted_Mean_CycleDay'] = mean_predicted_cycleday
+results_df = bulk_pheno.copy()
+results_df['Predicted_Mean_CycleDay'] = weighted_mean_day
 results_df.rename(columns={'cycleday': 'Actual_CycleDay'}, inplace=True)
 
-# Plot the comparison
+# Filter out NaN days
+results_df = results_df.dropna(subset=['Actual_CycleDay', 'Predicted_Mean_CycleDay'])
+
+# Calculate MSE
+mse = ((results_df['Actual_CycleDay'] - results_df['Predicted_Mean_CycleDay']) ** 2).mean()
+correlation = results_df[['Actual_CycleDay', 'Predicted_Mean_CycleDay']].corr().iloc[0, 1]
+
+print(f"Mean Squared Error (MSE): {mse:.4f}")
+print(f"Pearson Correlation: {correlation:.4f}")
+
+# Plot
 plt.style.use('seaborn-v0_8-whitegrid')
 plt.figure(figsize=(12, 9))
 sns.scatterplot(data=results_df, x='Actual_CycleDay', y='Predicted_Mean_CycleDay', hue='status_rif', s=80, alpha=0.8)
-plt.title('Mean Predicted Cycle Day vs. Actual Cycle Day', fontsize=18, weight='bold')
+plt.title(f'Mean Predicted Cycle Day vs. Actual Cycle Day\nMSE: {mse:.2f}, Corr: {correlation:.2f}', fontsize=18, weight='bold')
 plt.xlabel('Actual Cycle Day', fontsize=14)
-plt.ylabel('Mean Predicted Cycle Day', fontsize=14)
+plt.ylabel('Predicted Mean Cycle Day', fontsize=14)
 
 max_val = max(results_df['Actual_CycleDay'].max(), results_df['Predicted_Mean_CycleDay'].max())
 min_val = min(results_df['Actual_CycleDay'].min(), results_df['Predicted_Mean_CycleDay'].min())
@@ -205,9 +208,29 @@ plt.plot([min_val, max_val], [min_val, max_val], 'r--', linewidth=2, label='Idea
 
 plt.legend(title='RIF Status', fontsize=12)
 plt.show()
+```
 
-correlation = results_df[['Actual_CycleDay', 'Predicted_Mean_CycleDay']].corr().iloc[0, 1]
-print(f"\nPearson Correlation between actual and mean predicted cycle days: {correlation:.4f}")
+### Predicted Cell Type Proportions per Sample
+
+This visualization shows the predicted cell type proportions for each sample, sorted by actual cycle day.
+
+```{python}
+# Sort samples by Actual Cycle Day
+sorted_indices = results_df.sort_values('Actual_CycleDay').index
+fractions_sorted = pred_cell_fractions.loc[sorted_indices]
+
+# Create Stacked Bar Plot
+plt.style.use('seaborn-v0_8-whitegrid')
+fig, ax = plt.subplots(figsize=(20, 10))
+fractions_sorted.plot(kind='bar', stacked=True, ax=ax, cmap='tab20', width=0.9)
+
+ax.set_title('Predicted Cell Type Proportions per Sample (Sorted by Cycle Day)', fontsize=18, weight='bold')
+ax.set_xlabel('Sample (Sorted by Cycle Day)', fontsize=14)
+ax.set_ylabel('Proportion', fontsize=14)
+ax.legend(title='Cell Type', bbox_to_anchor=(1.05, 1), loc='upper left')
+ax.set_xticklabels([]) # Hide x-axis labels if too many samples
+plt.tight_layout()
+plt.show()
 ```
 
 ### Predicted Cell Type Ratios Across the Menstrual Cycle

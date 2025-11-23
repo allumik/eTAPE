@@ -17,7 +17,9 @@ This document details the preprocessing steps for the single-cell and bulk RNA-s
 import pandas as pd
 import numpy as np
 import anndata
-import scanpy as sc
+import scanpy as sc # this requires the etape_preproc env
+import matplotlib.pyplot as plt
+import seaborn as sns
 import os
 import sys
 
@@ -171,19 +173,40 @@ train_adata = anndata.AnnData(
 )
 train_adata.var_names = sc_adata.var_names
 
-train_x, train_y, test_x, genename, celltypes, samplename = ProcessInputData(
+# 1. Run the preprocessing step
+(
+    scaled_train_x, 
+    train_y, 
+    scaled_test_x, 
+    genename, 
+    celltypes, 
+    samplename, 
+    unscaled_train_x, 
+    unscaled_test_x
+) = ProcessInputData(
   train_adata,
   bulk_df_samples_as_rows,
   scaler='mms',
   variance_threshold=.95
 )
 
-# import seaborn as sns
-# import matplotlib.pyplot as plt
-# sns.histplot(data=np.mean(train_x, axis=0), kde=True, edgecolor=None)
-# sns.histplot(data=np.mean(test_x, axis=0), kde=True, edgecolor=None)
-# plt.legend(title='datatype', labels=['trainingdata', 'testdata'])
-# plt.show()
+# Plot distributions before scaling
+plt.figure(figsize=(10, 6))
+sns.histplot(np.mean(unscaled_train_x, axis=0), kde=True, label='Training Data', stat='density')
+sns.histplot(np.mean(unscaled_test_x, axis=0), kde=True, label='Test Data', stat='density')
+plt.title('Distribution of Mean Gene Expression (Before Scaling)')
+plt.xlabel('Mean Expression (log1p)')
+plt.legend()
+plt.show()
+
+# Plot distributions after scaling
+plt.figure(figsize=(10, 6))
+sns.histplot(np.mean(scaled_train_x, axis=0), kde=True, label='Training Data', stat='density')
+sns.histplot(np.mean(scaled_test_x, axis=0), kde=True, label='Test Data', stat='density')
+plt.title('Distribution of Mean Gene Expression (After Scaling)')
+plt.xlabel('Mean Expression (Scaled)')
+plt.legend()
+plt.show()
 ```
 
 ## 4. Save Processed Data
@@ -193,10 +216,10 @@ train_x, train_y, test_x, genename, celltypes, samplename = ProcessInputData(
 output_dir = "./data/processed"
 os.makedirs(output_dir, exist_ok=True)
 
-np.save(os.path.join(output_dir, "train_x.npy"), train_x)
+np.save(os.path.join(output_dir, "train_x.npy"), scaled_train_x)
 np.save(os.path.join(output_dir, "train_y.npy"), train_y)
 np.save(os.path.join(output_dir, "train_c.npy"), c_vector)
-np.save(os.path.join(output_dir, "test_x.npy"), test_x)
+np.save(os.path.join(output_dir, "test_x.npy"), scaled_test_x)
 pd.DataFrame(samplename).to_pickle(os.path.join(output_dir, "test_index.pkl"))
 pd.DataFrame(celltypes).to_pickle(os.path.join(output_dir, "cell_types.pkl"))
 pd.DataFrame(genename).to_pickle(os.path.join(output_dir, "genename.pkl"))

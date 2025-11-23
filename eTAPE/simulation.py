@@ -15,7 +15,8 @@ def generate_simulated_data(
   sparse_prob=0.5,
   rare=False,
   rare_percentage=0.4,
-  donor_col='samplename'
+  donor_col='samplename',
+  stage_col='cyclephase_class'
 ):
   """
   Generates simulated bulk RNA-seq data from single-cell data,
@@ -28,6 +29,7 @@ def generate_simulated_data(
   :param samplenum: Total number of pseudobulk samples to generate across all donors.
   :param random_state: Seed for reproducibility.
   :param donor_col: Column name in sc_data.obs that identifies the donor for each cell.
+  :param stage_col: Column name in sc_data.obs that identifies the stage/phase for each cell.
   """
   print('Reading single-cell dataset...')
   if isinstance(sc_data, str):
@@ -63,6 +65,7 @@ def generate_simulated_data(
   # Prepare lists to store results
   all_samples = []
   all_props = []
+  all_stages = []
 
   if random_state is not None:
     np.random.seed(random_state)
@@ -72,6 +75,12 @@ def generate_simulated_data(
     # Filter cells for the current donor
     donor_adata = sc_data[sc_data.obs[donor_col] == donor]
     donor_cell_indices = np.arange(donor_adata.n_obs)
+    
+    # Get donor stage (assume constant per donor)
+    if stage_col in donor_adata.obs.columns:
+        donor_stage = donor_adata.obs[stage_col].iloc[0]
+    else:
+        donor_stage = np.nan
 
     for _ in range(samples_per_donor):
       # Sample n cells with replacement from the current donor
@@ -79,6 +88,12 @@ def generate_simulated_data(
       
       # Aggregate expression data
       pseudobulk_sample = donor_adata.X[selected_indices, :].sum(axis=0)
+      # If sparse, sum returns matrix (1, n_vars). Convert to 1D array.
+      if hasattr(pseudobulk_sample, "A1"):
+          pseudobulk_sample = pseudobulk_sample.A1
+      else:
+          pseudobulk_sample = np.asarray(pseudobulk_sample).flatten()
+          
       all_samples.append(pseudobulk_sample)
       
       # Calculate cell type proportions for the sample
@@ -86,13 +101,18 @@ def generate_simulated_data(
       counts = sampled_cell_types.value_counts().reindex(unique_celltypes, fill_value=0)
       proportions = counts / counts.sum()
       all_props.append(proportions.values)
+      all_stages.append(donor_stage)
 
   # Convert lists to numpy arrays
   final_samples = np.array(all_samples)
   final_props = np.array(all_props)
+  final_stages = np.array(all_stages)
 
   # Create the final AnnData object
   prop_df = pd.DataFrame(final_props, columns=unique_celltypes)
+  if stage_col is not None:
+      prop_df[stage_col] = final_stages
+      
   simudata = anndata.AnnData(
     X=final_samples,
     obs=prop_df,
