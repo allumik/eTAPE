@@ -16,112 +16,106 @@ import matplotlib.pyplot as plt
 import seaborn as sns
 import sys
 import os
-from sklearn.metrics import confusion_matrix
+from sklearn.metrics import confusion_matrix, mean_squared_error
 
-# Add the parent directory to the path to find the eTAPE package
-if not os.path.exists('./data/'):
-  directory = os.path.dirname(os.path.abspath(os.getcwd()))
-  sys.path.insert(0, directory)
-  os.chdir(directory)
-  print(f"Changed working directory to: {directory}")
-
-try:
-  from eTAPE.model import eTAPE
-except ImportError:
-  from eTAPE.eTAPE.model import eTAPE
+# Set plot style
+sns.set_theme(style="whitegrid")
 ```
 
-## 2. Load Model and Results
+# 1. Load Model and Results
 
 ```{python}
-# --- Load results from files ---
+# --- Configuration ---
 results_dir = "./results"
 data_dir = "./data"
+noise_class_name = "Unknown_Noise"
 
-# Load predictions from full model run
+# --- Load Predictions ---
+# 1. Cell Type Proportions (DataFrame: Samples x CellTypes)
+# This may now contain an 'Unknown_Noise' column
 pred_cell_fractions = pd.read_csv(os.path.join(results_dir, "predicted_proportions_full.csv"), index_col=0)
+
+# 2. Regression Outputs (Numpy: Samples x (CellTypes * 2))
+# Flattened Sin/Cos pairs for each cell type
 pred_continuous = np.load(os.path.join(results_dir, "predicted_stages_full.npy"))
 
-# Load metadata
-# We use the same file as in train_full_model.py
+# --- Load Metadata ---
+# We use the feather file containing true phenotypes
 bulk_pheno = pd.read_feather(os.path.join(data_dir, "star_mat_pheno.feather")).set_index("sample")
 
-# Filter bulk_pheno to match predictions
-# The predictions might be a subset if some samples were dropped
+# --- Align Data ---
+# Find intersection of samples between predictions and ground truth
 common_indices = pred_cell_fractions.index.intersection(bulk_pheno.index)
+
+# Filter both to match
 pred_cell_fractions = pred_cell_fractions.loc[common_indices]
-pred_continuous = pred_continuous[pred_cell_fractions.index.get_indexer(common_indices)] # Assuming order matches or reorder?
-# Wait, pred_continuous is numpy array. We need to be careful about order.
-# train_full_model.py: 
-# real_bulk = bulk_counts.T
-# Pred = ...
-# HeadPred = ...
-# Pred.to_csv(...)
-# np.save(..., HeadPred)
-# So Pred and HeadPred are aligned.
-# If we reorder Pred, we must reorder HeadPred.
-# But here we just loaded them. They should be aligned.
-# We just need to subset bulk_pheno to match Pred.
-bulk_pheno = bulk_pheno.loc[pred_cell_fractions.index]
+bulk_pheno = bulk_pheno.loc[common_indices]
+
+# Handle the numpy array alignment (assuming strict order output from predict step)
+# If the CSV was shuffled or saved differently, this might need more robust handling.
+# Here we assume pred_continuous corresponds 1:1 to the rows in the CSV before subsetting.
+# We need the indices of the common samples relative to the original CSV to subset the numpy array.
+original_csv_index = pd.read_csv(os.path.join(results_dir, "predicted_proportions_full.csv"), index_col=0).index
+numeric_indices = [original_csv_index.get_loc(idx) for idx in common_indices]
+pred_continuous = pred_continuous[numeric_indices]
 
 cell_types = pred_cell_fractions.columns.tolist()
 n_cell_types = len(cell_types)
 n_samples = pred_cell_fractions.shape[0]
 
-print("Model results and metadata loaded successfully.")
-print(f"Samples: {n_samples}, Cell Types: {n_cell_types}")
+print("Data loaded and aligned.")
+print(f"Samples: {n_samples}")
+print(f"Cell Types: {n_cell_types}")
+if noise_class_name in cell_types:
+    print(f"Note: '{noise_class_name}' class detected.")
 ```
 
-## 3. Regression Analysis
-
-### Decode Cyclical Predictions
+# 2. Decode Cyclical Predictions
 The model now outputs sine and cosine values for the cycle phase. We need to decode these back to a single phase value using `arctan2`.
 
 ```{python}
-# The model predicts sin and cos for each phase, so we decode it back to a phase [0, 5]
-T = 6 # Number of phases ('M', 'EP', 'LP', 'ES', 'MS', 'LS')
-n_cell_types = len(cell_types)
-n_samples = pred_continuous.shape[0]
-
+T = 6  # Number of phases ('M', 'EP', 'LP', 'ES', 'MS', 'LS')
 pred_phase = np.zeros((n_samples, n_cell_types))
 
 for i in range(n_cell_types):
-    # Extract the sin and cos values for the i-th cell type
+    # Extract sin/cos pair for i-th cell type
+    # Layout is [Sin_CT1, Cos_CT1, Sin_CT2, Cos_CT2, ...]
     sin_vals = pred_continuous[:, 2*i]
     cos_vals = pred_continuous[:, 2*i + 1]
     
-    # Calculate the angle in radians
+    # Calculate angle in radians [-pi, pi]
     angle = np.arctan2(sin_vals, cos_vals)
     
-    # Convert angle from [-pi, pi] to phase [0, T-1]
-    phase = (angle / (2 * np.pi) * T)
-    phase[phase < 0] += T # Map negative angles to the [0, T] range
+    # Map to phase [0, T]
+    # angle / 2pi gives [-0.5, 0.5]. Multiply by T.
+    phase = (angle / (2 * np.pi)) * T
+    phase[phase < 0] += T  # Shift negative values to positive range
+    
     pred_phase[:, i] = phase
 
-# pred_phase now contains the predicted phase [0, 5] for each cell type for each sample
-print("Shape of decoded phase predictions:", pred_phase.shape)
+# Create DataFrame for easier handling
+pred_phase_df = pd.DataFrame(
+    pred_phase, 
+    index=pred_cell_fractions.index, 
+    columns=[ct for ct in cell_types]
+)
+
+print("Phase decoding complete.")
 ```
 
-### Predicted Cycle Phase Distribution per Cell Type, Faceted by True Cycle Phase
+# 3. Predicted Phase Distribution (Biological Types Only)
+
+We investigate the distribution of predicted phases for each cell type. We exclude the Unknown_Noise class from this visualization as it does not have a meaningful biological cycle phase.
 
 ```{python}
-# Create a DataFrame with the decoded phase predictions
-pred_phase_df = pd.DataFrame(pred_phase, index=pred_cell_fractions.index, columns=[f'{ct}_cyclephase' for ct in cell_types])
+# --- Prepare Data for Plotting ---
+# Filter out the noise class for phase analysis
+bio_cell_types = [ct for ct in cell_types if ct != noise_class_name]
+plot_phase_df = pred_phase_df[bio_cell_types].copy()
 
-# Define a function to map Timing_LH to phases
-# Assuming Timing_LH is numeric (days relative to LH)
-# LH is typically Day 14.
-# M: 0-6 (LH-14 to LH-8)
-# EP: 7-9 (LH-7 to LH-5)
-# LP: 10-13 (LH-4 to LH-1)
-# ES: 14-18 (LH+0 to LH+4)
-# MS: 19-23 (LH+5 to LH+9)
-# LS: 24-28 (LH+10 to LH+14)
-# This is approximate. Let's use the provided day_to_phase logic but adapted for Timing_LH.
-# Or if 'cycleday' exists, use it.
-# Let's assume 'Timing_LH' is available and convert to 'cycleday' approx.
+# Add True Phase Info
+# Logic: Convert 'Timing_LH' or 'cycleday' to categorical Phase
 if 'cycleday' not in bulk_pheno.columns and 'Timing_LH' in bulk_pheno.columns:
-    # Convert Timing_LH to numeric if needed
     bulk_pheno['Timing_LH'] = pd.to_numeric(bulk_pheno['Timing_LH'], errors='coerce')
     bulk_pheno['cycleday'] = bulk_pheno['Timing_LH'] + 14
 
@@ -134,132 +128,165 @@ def day_to_phase(day):
     if day <= 23: return 'MS'
     return 'LS'
 
-# Create a dataframe for plotting
-plot_df = pred_phase_df.copy()
-plot_df.columns = [c.replace('_cyclephase', '') for c in plot_df.columns] 
+plot_phase_df['True_Phase'] = bulk_pheno['cycleday'].apply(day_to_phase)
+plot_phase_df['Status_RIF'] = bulk_pheno['status_rif']
 
-# Add true cycle phase information
-true_phases = bulk_pheno['cycleday'].apply(day_to_phase)
-plot_df['True_Phase'] = true_phases
-plot_df['Status_RIF'] = bulk_pheno['status_rif']
+# Melt for Seaborn
+plot_df_long = plot_phase_df.melt(
+    id_vars=['True_Phase', 'Status_RIF'], 
+    var_name='Cell_Type', 
+    value_name='Predicted_CyclePhase'
+)
 
-# Melt the dataframe
-plot_df_long = plot_df.melt(id_vars=['True_Phase', 'Status_RIF'], var_name='Cell_Type', value_name='Predicted_CyclePhase')
-
-# Create the faceted violin plot
+# --- Plotting ---
 g = sns.catplot(
     data=plot_df_long,
     x='Cell_Type',
     y='Predicted_CyclePhase',
     col='True_Phase',
+    col_order=['M', 'EP', 'LP', 'ES', 'MS', 'LS'],
     kind='box',
-    col_wrap=2,
+    col_wrap=3,
     sharex=False,
-    height=6,
-    aspect=1.2
+    height=5,
+    aspect=1.2,
+    palette="viridis"
 )
 
-g.fig.suptitle('Predicted Cycle Phase Distribution per Cell Type, Faceted by True Cycle Phase', y=1.03, fontsize=18, weight='bold')
-g.set_axis_labels("Cell Type", "Predicted Cycle Phase (0-5)")
-g.set_titles("True Phase: {col_name}", size=14)
-g.set_xticklabels(rotation=90)
-plt.tight_layout(rect=[0, 0, 1, 0.97])
+g.fig.suptitle('Predicted Cycle Phase by Cell Type (Biological Only)', y=1.02, fontsize=16, weight='bold')
+g.set_axis_labels("Cell Type", "Predicted Phase (0-6)")
+g.set_titles("{col_name}")
+for ax in g.axes.flat:
+    for label in ax.get_xticklabels():
+        label.set_rotation(90)
+
 plt.show()
 ```
 
-### Mean Predicted Cycle Day vs. Actual Cycle Day (MSE Analysis)
+# 4. Mean Predicted Cycle Day vs. Actual (Weighted Analysis)
 
 This plot shows the correlation between the true cycle day and the mean predicted cycle day. We also calculate the Mean Squared Error (MSE).
 
 ```{python}
-# Define a reverse map from phase [0-5] to an approximate day
-phase_to_day_map = {0: 3.5, 1: 8, 2: 11.5, 3: 16, 4: 21, 5: 26} # Midpoints of phases
-pred_day_df = pred_phase_df.apply(lambda x: x.round().map(phase_to_day_map))
+# Map phase [0-6] to approx Cycle Day
+# M(0-6)->3, EP(7-9)->8, LP(10-13)->11.5, ES(14-18)->16, MS(19-23)->21, LS(24-28)->26
+phase_to_day_map = {0: 3.5, 1: 8.0, 2: 11.5, 3: 16.0, 4: 21.0, 5: 26.0}
 
-# Calculate the weighted mean of predicted cycle days
-# Weighted by predicted cell type proportions
-weighted_mean_day = (pred_day_df * pred_cell_fractions).sum(axis=1)
+# Convert continuous phase to discrete integers for mapping, then to days
+# (Note: Could also map linearly, but using discrete midpoints for consistency with phase definitions)
+pred_day_raw = pred_phase_df.apply(lambda x: x.clip(0, 5.99).astype(int).map(phase_to_day_map))
 
-results_df = bulk_pheno.copy()
-results_df['Predicted_Mean_CycleDay'] = weighted_mean_day
+# --- Calculate Weighted Mean (Excluding Noise) ---
+bio_types = [ct for ct in cell_types if ct != noise_class_name]
+
+# 1. Select biological proportions and predictions
+bio_props = pred_cell_fractions[bio_types]
+bio_days = pred_day_raw[bio_types]
+
+# 2. Calculate numerator: sum(prob * day) !! not used, just mean days taken
+numerator = bio_days.mean(axis=1)
+
+# 3. Calculate denominator: sum(prob) -> Total Biological Signal
+denominator = bio_props.sum(axis=1)
+
+# 4. Weighted Mean (Handling potential div/0 if a sample is 100% noise, though unlikely)
+pred_mean_day = numerator / denominator.replace(0, 1)
+
+# Combine into Results DataFrame
+results_df = bulk_pheno[["ages", "status_rif", "cycleday"]].copy()
 results_df.rename(columns={'cycleday': 'Actual_CycleDay'}, inplace=True)
+results_df['Predicted_Mean_CycleDay'] = pred_mean_day
 
-# Filter out NaN days
+# Drop NaNs
 results_df = results_df.dropna(subset=['Actual_CycleDay', 'Predicted_Mean_CycleDay'])
 
-# Calculate MSE
-mse = ((results_df['Actual_CycleDay'] - results_df['Predicted_Mean_CycleDay']) ** 2).mean()
-correlation = results_df[['Actual_CycleDay', 'Predicted_Mean_CycleDay']].corr().iloc[0, 1]
+# Stats
+mse = mean_squared_error(results_df['Actual_CycleDay'], results_df['Predicted_Mean_CycleDay'])
+corr = results_df[['Actual_CycleDay', 'Predicted_Mean_CycleDay']].corr().iloc[0, 1]
 
-print(f"Mean Squared Error (MSE): {mse:.4f}")
-print(f"Pearson Correlation: {correlation:.4f}")
+print(f"MSE (Biological Signal Only): {mse:.4f}")
+print(f"Pearson Correlation: {corr:.4f}")
 
 # Plot
-plt.style.use('seaborn-v0_8-whitegrid')
-plt.figure(figsize=(12, 9))
-sns.scatterplot(data=results_df, x='Actual_CycleDay', y='Predicted_Mean_CycleDay', hue='status_rif', s=80, alpha=0.8)
-plt.title(f'Mean Predicted Cycle Day vs. Actual Cycle Day\nMSE: {mse:.2f}, Corr: {correlation:.2f}', fontsize=18, weight='bold')
-plt.xlabel('Actual Cycle Day', fontsize=14)
-plt.ylabel('Predicted Mean Cycle Day', fontsize=14)
+plt.figure(figsize=(10, 8))
+sns.scatterplot(
+    data=results_df, 
+    x='Actual_CycleDay', 
+    y='Predicted_Mean_CycleDay', 
+    hue='status_rif', 
+    s=80, 
+    alpha=0.7,
+    palette="deep"
+)
+plt.plot([0, 30], [0, 30], 'r--', lw=2, label='Identity')
 
-max_val = max(results_df['Actual_CycleDay'].max(), results_df['Predicted_Mean_CycleDay'].max())
-min_val = min(results_df['Actual_CycleDay'].min(), results_df['Predicted_Mean_CycleDay'].min())
-plt.plot([min_val, max_val], [min_val, max_val], 'r--', linewidth=2, label='Ideal (y=x)')
-
-plt.legend(title='RIF Status', fontsize=12)
+plt.title(f'Temporal Recovery (Bio-Signal Weighted)\nMSE: {mse:.2f}, R: {corr:.2f}', fontsize=15)
+plt.xlabel("Actual Cycle Day")
+plt.ylabel("Predicted Cycle Day")
+plt.legend(title="Status")
 plt.show()
 ```
 
-### Predicted Cell Type Proportions per Sample
+# 4. Predicted Cell Type Proportions per Sample
 
 This visualization shows the predicted cell type proportions for each sample, sorted by actual cycle day.
 
 ```{python}
-# Sort samples by Actual Cycle Day
-sorted_indices = results_df.sort_values('Actual_CycleDay').index
-fractions_sorted = pred_cell_fractions.loc[sorted_indices]
+# Sort by cycle day for visual continuity
+sorted_idx = results_df.sort_values('Actual_CycleDay').index
+fractions_sorted = pred_cell_fractions.loc[sorted_idx]
 
-# Create Stacked Bar Plot
-plt.style.use('seaborn-v0_8-whitegrid')
-fig, ax = plt.subplots(figsize=(20, 10))
-fractions_sorted.plot(kind='bar', stacked=True, ax=ax, cmap='tab20', width=0.9)
+# Define colors: specific color for Noise
+colors = sns.color_palette("tab20", n_cell_types)
+color_map = dict(zip(cell_types, colors))
+if noise_class_name in color_map:
+    color_map[noise_class_name] = (0.3, 0.3, 0.3) # Dark Grey for Noise
 
-ax.set_title('Predicted Cell Type Proportions per Sample (Sorted by Cycle Day)', fontsize=18, weight='bold')
-ax.set_xlabel('Sample (Sorted by Cycle Day)', fontsize=14)
-ax.set_ylabel('Proportion', fontsize=14)
-ax.legend(title='Cell Type', bbox_to_anchor=(1.05, 1), loc='upper left')
-ax.set_xticklabels([]) # Hide x-axis labels if too many samples
+plt.figure(figsize=(20, 8))
+fractions_sorted.plot(
+    kind='bar', 
+    stacked=True, 
+    width=1.0, 
+    color=[color_map[c] for c in fractions_sorted.columns],
+    ax=plt.gca()
+)
+
+plt.title('Predicted Cell Type Proportions (Including Noise Fraction)', fontsize=16)
+plt.xlabel('Samples (Sorted by Cycle Day)')
+plt.ylabel('Proportion')
+plt.xticks([]) # Hide sample names
+plt.legend(bbox_to_anchor=(1.01, 1), loc='upper left')
 plt.tight_layout()
 plt.show()
 ```
 
-### Predicted Cell Type Ratios Across the Menstrual Cycle
+# 5. Predicted Cell Type Ratios Across the Menstrual Cycle
 
 This stacked area plot illustrates how the predicted proportions of different cell types change throughout the menstrual cycle. The samples on the x-axis are sorted by their true cycle day.
 
 ```{python}
-# --- Create a dataframe for the stacked area plot ---
-# Ensure bulk_pheno and pred_cell_fractions are aligned by index
-bulk_pheno_subset = bulk_pheno.loc[test_index]
-fractions_df = pred_cell_fractions.copy()
+# Add cycle day for grouping
+fractions_with_day = pred_cell_fractions.copy()
+fractions_with_day['Day'] = bulk_pheno['cycleday']
 
-# Add 'Actual_CycleDay' to the DataFrame
-fractions_df['Actual_CycleDay'] = bulk_pheno_subset['cycleday'].values
+# Group by day and average
+grouped = fractions_with_day.groupby('Day').mean()
 
-# Group by 'Actual_CycleDay' and calculate the mean cell type fractions for each day
-fractions_df_grouped = fractions_df.groupby('Actual_CycleDay').mean()
+# Plot
+plt.figure(figsize=(12, 8))
+grouped.plot(
+    kind='area', 
+    stacked=True, 
+    color=[color_map[c] for c in grouped.columns],
+    alpha=0.85,
+    ax=plt.gca()
+)
 
-# Create the stacked area plot
-plt.style.use('seaborn-v0_8-whitegrid')
-fig, ax = plt.subplots(figsize=(18, 10))
-fractions_df_grouped.plot(kind='area', stacked=True, ax=ax, cmap='tab20')
-
-# Improve layout and labels
-ax.set_title('Average Predicted Cell Type Ratios Across the Menstrual Cycle', fontsize=18, weight='bold')
-ax.set_xlabel('Actual Cycle Day', fontsize=14)
-ax.set_ylabel('Average Predicted Cell Type Proportion', fontsize=14)
-ax.legend(title='Cell Type', bbox_to_anchor=(1.05, 1), loc='upper left')
+plt.title('Cell Type Dynamics Across Menstrual Cycle', fontsize=16)
+plt.xlabel('Cycle Day')
+plt.ylabel('Average Proportion')
+plt.legend(bbox_to_anchor=(1.01, 1), loc='upper left')
+plt.margins(0, 0)
 plt.tight_layout()
 plt.show()
 ```
-

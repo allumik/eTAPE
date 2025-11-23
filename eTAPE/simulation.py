@@ -2,7 +2,7 @@ import anndata
 import numpy as np
 import pandas as pd
 from tqdm import tqdm
-from numpy.random import choice
+from numpy.random import choice, dirichlet, shuffle
 
 def generate_simulated_data(
   sc_data,
@@ -16,20 +16,18 @@ def generate_simulated_data(
   rare=False,
   rare_percentage=0.4,
   donor_col='samplename',
-  stage_col='cyclephase_class'
+  stage_col='cyclephase_class',
+  sampling_method='dirichlet',  # 'natural' or 'dirichlet'
+  noise_fraction=0.0,           # Fraction of reads from 'noise' source
+  alpha=0.5                     # Concentration parameter for Dirichlet
 ):
   """
-  Generates simulated bulk RNA-seq data from single-cell data,
-  stratifying by donor to ensure biological consistency.
-
-  :param sc_data: AnnData object or path to .h5ad file. Must contain 'celltype' and donor_col in .obs.
-  :param outname: Optional path to save the output AnnData object.
-  :param d_prior: Not used in donor-aware mode. Kept for compatibility.
-  :param n: Number of cells to sample for each pseudobulk replicate.
-  :param samplenum: Total number of pseudobulk samples to generate across all donors.
-  :param random_state: Seed for reproducibility.
-  :param donor_col: Column name in sc_data.obs that identifies the donor for each cell.
-  :param stage_col: Column name in sc_data.obs that identifies the stage/phase for each cell.
+  Generates simulated bulk RNA-seq data with advanced sampling strategies.
+  
+  New Parameters:
+  :param sampling_method: 'natural' (preserves SC frequencies) or 'dirichlet' (uniform coverage of simplex).
+  :param noise_fraction: Float 0.0-1.0. Adds a synthetic 'Unknown' noise component.
+  :param alpha: Dirichlet concentration. <1.0 favors sparse mixtures (pure samples), >1.0 favors even mixtures.
   """
   print('Reading single-cell dataset...')
   if isinstance(sc_data, str):
@@ -44,25 +42,28 @@ def generate_simulated_data(
   if 'celltype' not in sc_data.obs.columns:
     raise ValueError("'celltype' column not found in sc_data.obs.")
 
-  print('Reading dataset is done.')
-
-  # Ensure data is in memory and get gene names
+  # Ensure data is in memory
   sc_data = sc_data.to_memory()
   genename = sc_data.var_names.tolist()
+  n_genes = len(genename)
   
-  # Get unique donors and cell types
   unique_donors = sc_data.obs[donor_col].unique()
   unique_celltypes = sorted(sc_data.obs['celltype'].unique())
+  n_types = len(unique_celltypes)
   
-  # Calculate number of samples per donor
+  # Calculate background noise profile (average expression shuffled)
+  # This serves as the "Unknown" profile
+  if noise_fraction > 0:
+    print("Generating background noise profile...")
+    avg_expression = np.array(sc_data.X.mean(axis=0)).flatten()
+    noise_profile = avg_expression.copy()
+    np.random.shuffle(noise_profile) # Shuffle genes to break biological correlations
+    unique_celltypes.append("Unknown_Noise")
+
   samples_per_donor = samplenum // len(unique_donors)
   if samples_per_donor == 0:
     samples_per_donor = 1
-    print(f"Warning: samplenum ({samplenum}) is less than the number of donors. Generating 1 sample per donor.")
-
-  print(f"Generating {samples_per_donor} pseudobulk samples per donor.")
-
-  # Prepare lists to store results
+  
   all_samples = []
   all_props = []
   all_stages = []
@@ -70,45 +71,83 @@ def generate_simulated_data(
   if random_state is not None:
     np.random.seed(random_state)
 
-  print('Sampling cells from each donor to compose pseudo-bulk data...')
+  print(f'Sampling cells ({sampling_method} strategy) from each donor...')
+  
   for donor in tqdm(unique_donors, desc="Processing Donors"):
-    # Filter cells for the current donor
     donor_adata = sc_data[sc_data.obs[donor_col] == donor]
-    donor_cell_indices = np.arange(donor_adata.n_obs)
     
-    # Get donor stage (assume constant per donor)
+    # Pre-calculate indices per cell type for this donor
+    type_indices = {ct: np.where(donor_adata.obs['celltype'] == ct)[0] for ct in unique_celltypes if ct != "Unknown_Noise"}
+    
+    # Get donor stage
     if stage_col in donor_adata.obs.columns:
         donor_stage = donor_adata.obs[stage_col].iloc[0]
     else:
         donor_stage = np.nan
 
     for _ in range(samples_per_donor):
-      # Sample n cells with replacement from the current donor
-      selected_indices = choice(donor_cell_indices, size=n, replace=True)
+      current_sample_counts = np.zeros(n_genes)
+      current_sample_props = pd.Series(0.0, index=unique_celltypes)
       
-      # Aggregate expression data
-      pseudobulk_sample = donor_adata.X[selected_indices, :].sum(axis=0)
-      # If sparse, sum returns matrix (1, n_vars). Convert to 1D array.
-      if hasattr(pseudobulk_sample, "A1"):
-          pseudobulk_sample = pseudobulk_sample.A1
+      # Determine target proportions
+      if sampling_method == 'dirichlet':
+        # Sample proportions from Dirichlet distribution
+        # This ensures we see samples dominated by rare cell types
+        target_props = dirichlet(np.full(n_types, alpha))
+        counts_per_type = np.random.multinomial(n, target_props)
+        target_dict = dict(zip([ct for ct in unique_celltypes if ct != "Unknown_Noise"], counts_per_type))
       else:
-          pseudobulk_sample = np.asarray(pseudobulk_sample).flatten()
-          
-      all_samples.append(pseudobulk_sample)
+        # Natural sampling
+        target_props = None
+        donor_indices = np.arange(donor_adata.n_obs)
+        selected = choice(donor_indices, size=n, replace=True)
+        # We process 'natural' via indices directly usually, but for consistency with noise:
+        sel_types = donor_adata.obs['celltype'].iloc[selected].value_counts()
+        target_dict = sel_types.to_dict()
+
+      # Construct Pseudobulk
+      effective_n = 0
+      for ct, count in target_dict.items():
+        if count == 0 or ct not in type_indices or len(type_indices[ct]) == 0:
+          continue
+        
+        # Sample cells for this specific type
+        chosen_cells = choice(type_indices[ct], size=count, replace=True)
+        
+        # Sum expression
+        ct_sum = donor_adata.X[chosen_cells, :].sum(axis=0)
+        if hasattr(ct_sum, "A1"): ct_sum = ct_sum.A1
+        else: ct_sum = np.asarray(ct_sum).flatten()
+        
+        current_sample_counts += ct_sum
+        current_sample_props[ct] = count
+        effective_n += count
       
-      # Calculate cell type proportions for the sample
-      sampled_cell_types = donor_adata.obs['celltype'].iloc[selected_indices]
-      counts = sampled_cell_types.value_counts().reindex(unique_celltypes, fill_value=0)
-      proportions = counts / counts.sum()
-      all_props.append(proportions.values)
+      # Inject Noise if requested
+      if noise_fraction > 0:
+        # Calculate how much signal is "noise"
+        # We scale noise to match the total count depth roughly
+        total_counts = current_sample_counts.sum()
+        noise_counts = noise_profile * (total_counts * noise_fraction / (1 - noise_fraction))
+        
+        current_sample_counts += noise_counts
+        
+        # Update proportions
+        # Re-normalize props to sum to 1 including noise
+        current_sample_props = current_sample_props / effective_n # Now sums to 1 (excluding noise)
+        current_sample_props *= (1 - noise_fraction)
+        current_sample_props["Unknown_Noise"] = noise_fraction
+      else:
+        current_sample_props = current_sample_props / effective_n
+
+      all_samples.append(current_sample_counts)
+      all_props.append(current_sample_props.values)
       all_stages.append(donor_stage)
 
-  # Convert lists to numpy arrays
   final_samples = np.array(all_samples)
   final_props = np.array(all_props)
   final_stages = np.array(all_stages)
 
-  # Create the final AnnData object
   prop_df = pd.DataFrame(final_props, columns=unique_celltypes)
   if stage_col is not None:
       prop_df[stage_col] = final_stages
