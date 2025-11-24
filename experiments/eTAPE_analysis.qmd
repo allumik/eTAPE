@@ -31,30 +31,26 @@ data_dir = "./data"
 noise_class_name = "Unknown_Noise"
 
 # --- Load Predictions ---
-# 1. Cell Type Proportions (DataFrame: Samples x CellTypes)
-# This may now contain an 'Unknown_Noise' column
 pred_cell_fractions = pd.read_csv(os.path.join(results_dir, "predicted_proportions_full.csv"), index_col=0)
-
-# 2. Regression Outputs (Numpy: Samples x (CellTypes * 2))
-# Flattened Sin/Cos pairs for each cell type
 pred_continuous = np.load(os.path.join(results_dir, "predicted_stages_full.npy"))
 
+# --- Load Training History ---
+# We check if history file exists to support older runs
+history_path = os.path.join(results_dir, "training_history.json")
+training_history = None
+if os.path.exists(history_path):
+    with open(history_path, 'r') as f:
+        training_history = json.load(f)
+
 # --- Load Metadata ---
-# We use the feather file containing true phenotypes
 bulk_pheno = pd.read_feather(os.path.join(data_dir, "star_mat_pheno.feather")).set_index("sample")
 
 # --- Align Data ---
-# Find intersection of samples between predictions and ground truth
 common_indices = pred_cell_fractions.index.intersection(bulk_pheno.index)
-
-# Filter both to match
 pred_cell_fractions = pred_cell_fractions.loc[common_indices]
 bulk_pheno = bulk_pheno.loc[common_indices]
 
-# Handle the numpy array alignment (assuming strict order output from predict step)
-# If the CSV was shuffled or saved differently, this might need more robust handling.
-# Here we assume pred_continuous corresponds 1:1 to the rows in the CSV before subsetting.
-# We need the indices of the common samples relative to the original CSV to subset the numpy array.
+# Handle numpy array alignment
 original_csv_index = pd.read_csv(os.path.join(results_dir, "predicted_proportions_full.csv"), index_col=0).index
 numeric_indices = [original_csv_index.get_loc(idx) for idx in common_indices]
 pred_continuous = pred_continuous[numeric_indices]
@@ -66,8 +62,48 @@ n_samples = pred_cell_fractions.shape[0]
 print("Data loaded and aligned.")
 print(f"Samples: {n_samples}")
 print(f"Cell Types: {n_cell_types}")
-if noise_class_name in cell_types:
-    print(f"Note: '{noise_class_name}' class detected.")
+```
+
+## Training metrics
+
+```{python}
+
+if training_history is not None:
+    fig, axes = plt.subplots(1, 2, figsize=(16, 6))
+    
+    # --- Plot 1: Single-Cell VAE Training ---
+    # Metrics: sc_recon, sc_kld, sc_cls, sc_regr
+    epochs_sc = range(len(training_history['sc_recon']))
+    axes[0].plot(epochs_sc, training_history['sc_recon'], label='Reconstruction (MSE)', linewidth=2)
+    axes[0].plot(epochs_sc, training_history['sc_kld'], label='KL Divergence', linewidth=2)
+    axes[0].plot(epochs_sc, training_history['sc_cls'], label='Classifier Loss', linestyle='--', alpha=0.7)
+    axes[0].plot(epochs_sc, training_history['sc_regr'], label='Regressor Loss', linestyle='--', alpha=0.7)
+    
+    axes[0].set_title("Phase 1: Single-Cell VAE Training", fontsize=14, weight='bold')
+    axes[0].set_xlabel("Epochs")
+    axes[0].set_ylabel("Loss")
+    axes[0].legend()
+    axes[0].set_yscale('log') # Log scale often helps visualize VAE convergence
+    
+    # --- Plot 2: Bulk Deconvolution Training ---
+    # Metrics: bulk_recon, bulk_prop, bulk_regr
+    epochs_bulk = range(len(training_history['bulk_recon']))
+    axes[1].plot(epochs_bulk, training_history['bulk_recon'], label='Bulk Recon (MSE)', linewidth=2)
+    axes[1].plot(epochs_bulk, training_history['bulk_prop'], label='Proportion Loss', linewidth=2)
+    axes[1].plot(epochs_bulk, training_history['bulk_regr'], label='Regressor Consistency', linestyle='--', alpha=0.7)
+    
+    axes[1].set_title("Phase 2: Bulk Deconvolution Training", fontsize=14, weight='bold')
+    axes[1].set_xlabel("Epochs")
+    axes[1].set_ylabel("Loss")
+    axes[1].legend()
+    axes[1].set_yscale('log')
+    
+    plt.tight_layout()
+    plt.show()
+else:
+    print("Training history not found. Skipping visualization.")
+
+
 ```
 
 # 2. Decode Cyclical Predictions
@@ -75,23 +111,9 @@ The model now outputs sine and cosine values for the cycle phase. We need to dec
 
 ```{python}
 T = 6  # Number of phases ('M', 'EP', 'LP', 'ES', 'MS', 'LS')
-pred_phase = np.zeros((n_samples, n_cell_types))
 
-for i in range(n_cell_types):
-    # Extract sin/cos pair for i-th cell type
-    # Layout is [Sin_CT1, Cos_CT1, Sin_CT2, Cos_CT2, ...]
-    sin_vals = pred_continuous[:, 2*i]
-    cos_vals = pred_continuous[:, 2*i + 1]
-    
-    # Calculate angle in radians [-pi, pi]
-    angle = np.arctan2(sin_vals, cos_vals)
-    
-    # Map to phase [0, T]
-    # angle / 2pi gives [-0.5, 0.5]. Multiply by T.
-    phase = (angle / (2 * np.pi)) * T
-    phase[phase < 0] += T  # Shift negative values to positive range
-    
-    pred_phase[:, i] = phase
+# pred_continuous is already (N, CellTypes) with values 0-1
+pred_phase = pred_continuous * T
 
 # Create DataFrame for easier handling
 pred_phase_df = pd.DataFrame(
@@ -100,7 +122,7 @@ pred_phase_df = pd.DataFrame(
     columns=[ct for ct in cell_types]
 )
 
-print("Phase decoding complete.")
+print("Scalar decoding complete.")
 ```
 
 # 3. Predicted Phase Distribution (Biological Types Only)

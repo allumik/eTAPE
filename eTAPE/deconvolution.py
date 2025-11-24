@@ -13,18 +13,9 @@ def normalize_stage_targets(stages, n_cell_types, period=6):
     Returns shape (N_Samples, N_CellTypes * 1)
     """
     # Normalize to [0, 1] range
-    # e.g., if period=6, max stage is 5. 5/6 = 0.83.
-    # We might want to divide by (period-1) to reach full 1.0, 
-    # but dividing by period keeps the cyclic interval spacing correct.
     norm_val = stages / float(period)
-    
-    # (N_Samples, 1)
     targets = norm_val.reshape(-1, 1)
-    
-    # Repeat for each cell type: (N_Samples, N_CellTypes, 1)
     targets_expanded = np.repeat(targets[:, np.newaxis, :], n_cell_types, axis=1)
-    
-    # Flatten last two dims: (N_Samples, N_CellTypes * 1)
     return targets_expanded.reshape(len(stages), -1)
 
 def Deconvolution(necessary_data, real_bulk, stage_col='cyclephase_class', sep='\t', variance_threshold=0.98,
@@ -34,7 +25,7 @@ def Deconvolution(necessary_data, real_bulk, stage_col='cyclephase_class', sep='
                   sampling_method='dirichlet', noise_fraction=0.05):
     """
     Performs deconvolution using the eTAPE Dual VAE model.
-    Updated for Scalar Regression (removed Sine/Cos).
+    Updated: Returns (CellTypeSigm, Pred, HeadPred, model) to allow accessing training history.
     """
     # 1. Load Single-Cell Data
     if isinstance(necessary_data, str):
@@ -52,7 +43,6 @@ def Deconvolution(necessary_data, real_bulk, stage_col='cyclephase_class', sep='
     
     if stage_col in sc_adata.obs:
         stages = sc_adata.obs[stage_col].values.astype(float)
-        # Normalize directly for SC targets (N, 1)
         train_reg_target = (stages / 6.0).reshape(-1, 1)
     else:
         print(f"Warning: '{stage_col}' not found in SC data. Using zeros for SC stage targets.")
@@ -110,14 +100,12 @@ def Deconvolution(necessary_data, real_bulk, stage_col='cyclephase_class', sep='
         sc_zeros = np.zeros((sc_train_y.shape[0], 1))
         sc_train_y = np.hstack([sc_train_y, sc_zeros])
 
-    # 5. Prepare Bulk Stage Targets (Scalar)
+    # 5. Prepare Bulk Stage Targets
     if stage_col in sim_bulk_adata.obs:
         stages = sim_bulk_adata.obs[stage_col].values.astype(float)
         stages = np.nan_to_num(stages, nan=0)
-        # Use new scalar normalization function
         bulk_train_c = normalize_stage_targets(stages, len(sim_celltypes))
     else:
-        # Shape is (N, C * 1)
         bulk_train_c = np.zeros((len(bulk_train_x), len(sim_celltypes)))
 
     print(f'SC Train shape: {sc_train_x.shape}')
@@ -139,4 +127,5 @@ def Deconvolution(necessary_data, real_bulk, stage_col='cyclephase_class', sep='
         predict_model(test_x=real_bulk_x, genename=genename, celltypes=sim_celltypes, 
                       samplename=samplename, model=model)
     
-    return CellTypeSigm, Pred, HeadPred
+    # Return model object to access loss_history
+    return CellTypeSigm, Pred, HeadPred, model

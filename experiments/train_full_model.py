@@ -3,6 +3,7 @@ import sys
 import pandas as pd
 import numpy as np
 import anndata
+import json
 
 # Add parent directory to path
 sys.path.append(os.getcwd())
@@ -11,6 +12,9 @@ from eTAPE.deconvolution import Deconvolution
 
 def run_pipeline():
     print("Starting Full Deconvolution Pipeline...", flush=True)
+    
+    # Ensure results directory exists BEFORE running, as train_model saves checkpoints
+    os.makedirs("results", exist_ok=True)
     
     # Paths
     sc_path = "data/endometriumAtlasV2_cells_with_counts.h5ad"
@@ -78,21 +82,28 @@ def run_pipeline():
         sc_adata.X = sc_adata.layers["counts"].copy()
     
     print("Starting Deconvolution (Full Run)...")
-    CellTypeSigm, Pred, HeadPred = Deconvolution(
+    
+    # Unpack 4 return values (Added 'model')
+    CellTypeSigm, Pred, HeadPred, model = Deconvolution(
         necessary_data=sc_adata,
         real_bulk=real_bulk,
         stage_col='cyclephase_class',
         save_model_name="results/eTAPE_Dual_VAE_full.pth",
-        epochs=128 # Full training epochs
+        epochs=512 # Full training epochs
     )
     
     print("Deconvolution Complete.")
     print("Predicted Proportions Head:\n", Pred.head())
     
     # Save results
-    os.makedirs("results", exist_ok=True)
     Pred.to_csv("results/predicted_proportions_full.csv")
     np.save("results/predicted_stages_full.npy", HeadPred)
+    
+    # Save Training History
+    history_path = "results/training_history.json"
+    with open(history_path, 'w') as f:
+        json.dump(model.loss_history, f)
+    print(f"Training history saved to {history_path}")
 
 if __name__ == "__main__":
     run_pipeline()

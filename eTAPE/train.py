@@ -129,7 +129,8 @@ def train_bulk_deconv(model, train_loader, optimizer, epochs=50):
         for x, y, c in train_loader:
             optimizer.zero_grad()
             
-            c_reshaped = c.view(-1, model.n_cell_types, 2)
+            # FIXED: Reshape to 1 dimension (scalar regression), not 2
+            c_reshaped = c.view(-1, model.n_cell_types, 1)
             
             x_recon_bulk, prop_logits, prop_softmax, regr_pred_per_type, z_per_type = model(x, mode='bulk')
             
