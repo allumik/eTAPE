@@ -89,7 +89,8 @@ def run_pipeline():
         real_bulk=real_bulk,
         stage_col='cyclephase_class',
         save_model_name="results/eTAPE_Dual_VAE_full.pth",
-        epochs=512 # Full training epochs
+        sc_epochs=250,    # Sufficient for representation learning
+        bulk_epochs=750   # Extended for convergence on deconvolution
     )
     
     print("Deconvolution Complete.")

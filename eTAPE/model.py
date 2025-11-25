@@ -8,9 +8,6 @@ device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 warnings.filterwarnings("ignore")
 
 def initialize_weight(m):
-    """
-    Applies Xavier uniform initialization to linear layers and sets biases to zero.
-    """
     if isinstance(m, nn.Linear):
         nn.init.xavier_uniform_(m.weight.data)
         if m.bias is not None:
@@ -19,18 +16,16 @@ def initialize_weight(m):
 class eTAPE(nn.Module):
     """
     eTAPE model architecture updated with TemporalVAE components.
-    Includes BatchNorm, LeakyReLU, and deep regression heads.
-    Updated: Uses Scalar Regression (1 output, Sigmoid) instead of Sin/Cos.
+    Uses Sine/Cosine encoding for cyclic time regression.
     """
     def __init__(self, input_dim, n_cell_types, latent_dim=64, hidden_dims=None):
         super(eTAPE, self).__init__()
-        self.name = 'eTAPE_Temporal_Scalar'
-        self.state = 'train_sc'  # 'train_sc' or 'train_bulk'
+        self.name = 'eTAPE_Temporal_Cyclic'
+        self.state = 'train_sc'
         self.input_dim = input_dim
         self.n_cell_types = n_cell_types
         self.latent_dim = latent_dim
         
-        # Logging history
         self.loss_history = {
             'sc_recon': [], 'sc_kld': [], 'sc_cls': [], 'sc_regr': [],
             'bulk_recon': [], 'bulk_prop': [], 'bulk_regr': [], 'bulk_kld': []
@@ -39,7 +34,7 @@ class eTAPE(nn.Module):
         if hidden_dims is None:
             hidden_dims = [input_dim, 256, 128, 64]
 
-        # --- 1. Single-Cell Encoder (TemporalVAE Style) ---
+        # --- 1. Single-Cell Encoder ---
         modules = []
         modules.append(nn.Sequential(
             nn.Linear(input_dim, hidden_dims[1]),
@@ -58,7 +53,7 @@ class eTAPE(nn.Module):
         self.fc_mu = nn.Linear(hidden_dims[-1], self.latent_dim)
         self.fc_var = nn.Linear(hidden_dims[-1], self.latent_dim)
 
-        # --- 2. Single-Cell Decoder (TemporalVAE Style) ---
+        # --- 2. Single-Cell Decoder ---
         rev_dims = list(reversed(hidden_dims))
         decoder_modules = []
         
@@ -78,12 +73,9 @@ class eTAPE(nn.Module):
         )
 
         # --- 3. Auxiliary Heads ---
-        
-        # A. Cell Type Classifier
         self.sc_classifier = nn.Linear(self.latent_dim, self.n_cell_types)
 
-        # B. Stage/Time Regressor (Scalar Version)
-        # Outputs a single value [0, 1] representing cycle progress
+        # B. Stage/Time Regressor (Sin/Cos Version)
         reg_hidden = hidden_dims[-1]
         self.reg_input = nn.Linear(self.latent_dim, reg_hidden)
         self.sc_regressor = nn.Sequential(
@@ -93,8 +85,8 @@ class eTAPE(nn.Module):
             nn.Linear(reg_hidden, 32),
             nn.BatchNorm1d(32),
             nn.Tanh(),
-            nn.Linear(32, 1), # Output: Scalar
-            nn.Sigmoid()      # Force to [0, 1] range
+            nn.Linear(32, 2), # Output: Sin, Cos
+            nn.Tanh()         # Range [-1, 1]
         )
 
         # --- 4. Bulk Deconvolution Components ---
@@ -134,7 +126,6 @@ class eTAPE(nn.Module):
         z = self.reparameterize(mu, log_var)
         
         x_recon = self.decode_sc(z)
-        
         cls_logits = self.sc_classifier(z)
         
         reg_h = self.reg_input(z)
@@ -159,8 +150,8 @@ class eTAPE(nn.Module):
         
         reg_h_flat = self.reg_input(z_flat)
         regr_pred_per_type_flat = self.sc_regressor(reg_h_flat)
-        # Reshape to (Batch, N_CellTypes, 1)
-        regr_pred_per_type = regr_pred_per_type_flat.view(-1, self.n_cell_types, 1)
+        # Reshape to (Batch, N_CellTypes, 2) for Sin/Cos
+        regr_pred_per_type = regr_pred_per_type_flat.view(-1, self.n_cell_types, 2)
 
         return x_recon_bulk, prop_logits, prop_softmax, regr_pred_per_type, z_per_type
 
@@ -170,7 +161,7 @@ class eTAPE(nn.Module):
         elif mode == 'bulk':
             return self.forward_bulk(x)
         else:
-            raise ValueError("Invalid mode. Choose 'sc' or 'bulk'.")
+            raise ValueError("Invalid mode.")
 
 class CustomDataset(Dataset):
     def __init__(self, X, Y=None, C=None, mode='sc'):

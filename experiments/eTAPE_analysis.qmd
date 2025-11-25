@@ -14,6 +14,7 @@ import pandas as pd
 import numpy as np
 import matplotlib.pyplot as plt
 import seaborn as sns
+import json
 import sys
 import os
 from sklearn.metrics import confusion_matrix, mean_squared_error
@@ -111,18 +112,29 @@ The model now outputs sine and cosine values for the cycle phase. We need to dec
 
 ```{python}
 T = 6  # Number of phases ('M', 'EP', 'LP', 'ES', 'MS', 'LS')
+pred_phase = np.zeros((n_samples, n_cell_types))
 
-# pred_continuous is already (N, CellTypes) with values 0-1
-pred_phase = pred_continuous * T
+for i in range(n_cell_types):
+    # Extract sin/cos pair for i-th cell type
+    sin_vals = pred_continuous[:, 2*i]
+    cos_vals = pred_continuous[:, 2*i + 1]
+    
+    # Calculate angle in radians [-pi, pi]
+    angle = np.arctan2(sin_vals, cos_vals)
+    
+    # Map to phase [0, T]
+    phase = (angle / (2 * np.pi)) * T
+    phase[phase < 0] += T
+    
+    pred_phase[:, i] = phase
 
-# Create DataFrame for easier handling
 pred_phase_df = pd.DataFrame(
     pred_phase, 
     index=pred_cell_fractions.index, 
     columns=[ct for ct in cell_types]
 )
 
-print("Scalar decoding complete.")
+print("Cyclic decoding complete.")
 ```
 
 # 3. Predicted Phase Distribution (Biological Types Only)

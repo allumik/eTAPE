@@ -7,26 +7,31 @@ from .utils import ProcessInputData, deseq2_normalize
 from .train import train_model, predict_model, reproducibility
 from .model import eTAPE
 
-def normalize_stage_targets(stages, n_cell_types, period=6):
+def encode_stage_targets(stages, n_cell_types, period=6):
     """
-    Normalizes stage labels (0..period-1) into scalar [0, 1] targets.
-    Returns shape (N_Samples, N_CellTypes * 1)
+    Encodes stage labels (0..period-1) into sin/cos targets.
+    Returns shape (N_Samples, N_CellTypes * 2)
     """
-    # Normalize to [0, 1] range
-    norm_val = stages / float(period)
-    targets = norm_val.reshape(-1, 1)
+    sin_val = np.sin(2 * np.pi * stages / period)
+    cos_val = np.cos(2 * np.pi * stages / period)
+    targets = np.stack([sin_val, cos_val], axis=1)
     targets_expanded = np.repeat(targets[:, np.newaxis, :], n_cell_types, axis=1)
     return targets_expanded.reshape(len(stages), -1)
 
 def Deconvolution(necessary_data, real_bulk, stage_col='cyclephase_class', sep='\t', variance_threshold=0.98,
                   scaler='mms', d_prior=None,
                   save_model_name=None, sparse=True,
-                  batch_size=128, epochs=128, seed=0,
+                  batch_size=128, epochs=128, 
+                  sc_epochs=None, bulk_epochs=None, # New arguments for granular control
+                  seed=0,
                   sampling_method='dirichlet', noise_fraction=0.05):
     """
     Performs deconvolution using the eTAPE Dual VAE model.
-    Updated: Returns (CellTypeSigm, Pred, HeadPred, model) to allow accessing training history.
     """
+    # Handle epoch defaults
+    if sc_epochs is None: sc_epochs = epochs
+    if bulk_epochs is None: bulk_epochs = epochs
+
     # 1. Load Single-Cell Data
     if isinstance(necessary_data, str):
         if necessary_data.endswith('.h5ad'):
@@ -43,10 +48,12 @@ def Deconvolution(necessary_data, real_bulk, stage_col='cyclephase_class', sep='
     
     if stage_col in sc_adata.obs:
         stages = sc_adata.obs[stage_col].values.astype(float)
-        train_reg_target = (stages / 6.0).reshape(-1, 1)
+        sin_val = np.sin(2 * np.pi * stages / 6)
+        cos_val = np.cos(2 * np.pi * stages / 6)
+        train_reg_target = np.stack([sin_val, cos_val], axis=1) # (N, 2)
     else:
         print(f"Warning: '{stage_col}' not found in SC data. Using zeros for SC stage targets.")
-        train_reg_target = np.zeros((sc_adata.n_obs, 1))
+        train_reg_target = np.zeros((sc_adata.n_obs, 2))
         
     if 'celltype' not in sc_adata.obs:
         raise ValueError("'celltype' column required in SC data.")
@@ -100,13 +107,21 @@ def Deconvolution(necessary_data, real_bulk, stage_col='cyclephase_class', sep='
         sc_zeros = np.zeros((sc_train_y.shape[0], 1))
         sc_train_y = np.hstack([sc_train_y, sc_zeros])
 
-    # 5. Prepare Bulk Stage Targets
+    # 5. Prepare Bulk Stage Targets (Sin/Cos)
     if stage_col in sim_bulk_adata.obs:
         stages = sim_bulk_adata.obs[stage_col].values.astype(float)
         stages = np.nan_to_num(stages, nan=0)
-        bulk_train_c = normalize_stage_targets(stages, len(sim_celltypes))
+        
+        n_bio_types = len(sim_celltypes) - 1 if noise_fraction > 0 else len(sim_celltypes)
+        bulk_c_bio = encode_stage_targets(stages, n_bio_types) # (N, Bio*2)
+        
+        if noise_fraction > 0:
+            noise_c = np.zeros((len(stages), 2))
+            bulk_train_c = np.hstack([bulk_c_bio, noise_c]) # (N, (Bio+1)*2)
+        else:
+            bulk_train_c = bulk_c_bio
     else:
-        bulk_train_c = np.zeros((len(bulk_train_x), len(sim_celltypes)))
+        bulk_train_c = np.zeros((len(bulk_train_x), len(sim_celltypes) * 2))
 
     print(f'SC Train shape: {sc_train_x.shape}')
     print(f'SC Targets shape: {sc_train_y.shape}')
@@ -116,16 +131,18 @@ def Deconvolution(necessary_data, real_bulk, stage_col='cyclephase_class', sep='
     reproducibility(seed)
     
     # 6. Train Model
+    print(f"Training Config - SC Epochs: {sc_epochs}, Bulk Epochs: {bulk_epochs}")
     model = train_model(sc_train_x, sc_train_y, train_reg_target,
                         bulk_train_x, bulk_train_y, bulk_train_c,
-                        batch_size=batch_size, sc_epochs=epochs, bulk_epochs=epochs,
+                        batch_size=batch_size, 
+                        sc_epochs=sc_epochs, 
+                        bulk_epochs=bulk_epochs,
                         model_name=save_model_name)
 
     print('Using Bulk Encoder for prediction.')
     
-    CellTypeSigm, Pred, HeadPred = \
+    CellTypeSigm, Pred, HeadPred, model = \
         predict_model(test_x=real_bulk_x, genename=genename, celltypes=sim_celltypes, 
                       samplename=samplename, model=model)
     
-    # Return model object to access loss_history
     return CellTypeSigm, Pred, HeadPred, model
