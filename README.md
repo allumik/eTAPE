@@ -1,9 +1,10 @@
-# eTAPE/README.md
 # eTAPE: endometrial Tissue-AdaPtive autoEncoder for accurate deconvolution and gene expression analysis
 
 **This model is able to accurately deconvolve bulk RNA-seq data into cell fractions and predict cell-type-specific gene expression at cell-type level based on scRNA-seq data, with a specific focus on endometrial tissue and predicting the cell development time per cell type.**
 
-This repository contains the code for eTAPE, a modified version of the TAPE model.
+This repository contains the code for eTAPE, a modified version of the TAPE model. Highly experimental, proceed with caution.
+
+`NB: As of 12.2025 this is not developed anymore due to insufficient predictive power of the TAPE approach for dual task learning of time-series prediction and deconvolution.` 
 
 ## Setup
 
