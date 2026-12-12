@@ -1,0 +1,10 @@
+numpy
+pandas
+anndata
+tqdm
+scikit-learn
+ipykernel
+matplotlib
+scanpy
+seaborn
+pyarrow
